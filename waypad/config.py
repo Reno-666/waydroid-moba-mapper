@@ -122,7 +122,7 @@ class JoystickConfig:
     x: float = 0.165          # Normalized [0..1] X center
     y: float = 0.775          # Normalized [0..1] Y center
     radius: float = 0.13      # Radius as fraction of screen height (keeps circle round)
-    deadzone: float = 0.14    # Inner radial deadzone [0..0.9]
+    deadzone: float = 0.10    # Inner radial deadzone [0..0.9]
     curve: float = 1.0        # Response curve exponent (1.0 = linear, >1.0 = finer near center)
     initial_touch_center: bool = True  # Touch center first before dragging (helps floating joysticks)
 
@@ -144,9 +144,9 @@ class CancelZoneConfig:
 
     x: float = 0.905
     y: float = 0.165
-    slide_steps: int = 4
-    slide_duration_ms: int = 32
-    hold_before_release_ms: int = 24
+    slide_steps: int = 3
+    slide_duration_ms: int = 18
+    hold_before_release_ms: int = 12
 
 
 @dataclass
@@ -159,9 +159,9 @@ class ButtonMapping:
     x: float = 0.5                       # Normalized X [0..1]
     y: float = 0.5                       # Normalized Y [0..1]
     aim_radius: float = 0.17             # Aim drag radius (fraction of height) for skill_aim
-    aim_deadzone: float = 0.12           # Right-stick deadzone for this skill
+    aim_deadzone: float = 0.09           # Right-stick deadzone for this skill
     aim_curve: float = 1.0               # Aim response curve
-    aim_start_delay_ms: int = 16         # Short delay between skill DOWN and first RS drag
+    aim_start_delay_ms: int = 6          # Short delay between skill DOWN and first RS drag
     turbo_hz: float = 8.0                # Tap frequency when action == "turbo_tap"
     invert_aim_y: bool = False           # Invert vertical aim if desired
     keep_last_aim: bool = False          # Keep last aimed vector if RS relaxes back into deadzone
@@ -176,14 +176,15 @@ class ButtonMapping:
 class GamepadSettings:
     """Gamepad hardware, trigger calibration & backend parameters."""
 
-    trigger_press_threshold: float = 0.40     # L2/R2 analog press threshold [0..1]
-    trigger_release_threshold: float = 0.22   # L2/R2 hysteresis release threshold
-    right_stick_deadzone: float = 0.12        # Global fallback RS deadzone
+    trigger_press_threshold: float = 0.20     # Snappy hair-trigger L2/R2 press threshold [0..1]
+    trigger_release_threshold: float = 0.08   # L2/R2 hysteresis release threshold
+    right_stick_deadzone: float = 0.09        # Global fallback RS deadzone
     swap_dinput_right_stick: bool = False     # For D-Input pads mapping RS to ABS_Z/ABS_RZ
     grab_gamepad: bool = True                 # Exclusive EVIOCGRAB (prevents Steam/Waydroid double-input!)
     touch_backend: TouchBackendMode = "waydroid"  # "waydroid" (direct FIFO) or "uinput" (Wayland virtual touch)
-    overlay_opacity: float = 0.45             # HUD overlay opacity in Play Mode
-    poll_rate_hz: int = 120                   # Smooth tick rate for interpolation & turbo
+    show_hud_on_start: bool = True            # Auto-show click-through button HUD overlay when starting mapper
+    overlay_opacity: float = 0.78             # Crisp HUD overlay opacity in Play Mode
+    poll_rate_hz: int = 250                   # High-frequency 250Hz tick rate (4ms) for snappy MOBA controls
 
 
 def _filter_dataclass_kwargs(cls: type, data: dict[str, Any]) -> dict[str, Any]:

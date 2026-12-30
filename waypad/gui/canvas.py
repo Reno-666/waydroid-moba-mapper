@@ -277,6 +277,10 @@ class MappingCanvas(QWidget):
             self._paint_studio_backdrop(p, rect)
         elif self.edit_mode:
             p.fillRect(self.rect(), QColor(10, 14, 24, 90))
+        else:
+            paint_play_hud(p, rect, self.profile, self.snapshot, opacity=self.hud_opacity)
+            p.end()
+            return
 
         p.setOpacity(self.hud_opacity)
 
@@ -579,3 +583,116 @@ class MappingCanvas(QWidget):
             p.setPen(QColor("#e2e8f0"))
             p.setFont(QFont("Sans Serif", 8))
             p.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, m.label)
+
+
+def _short_button_name(button: str) -> str:
+    return (
+        button.replace("DPAD_UP", "▲")
+        .replace("DPAD_DOWN", "▼")
+        .replace("DPAD_LEFT", "◀")
+        .replace("DPAD_RIGHT", "▶")
+        .replace("SELECT", "SEL")
+        .replace("START", "STA")
+    )
+
+
+def paint_play_hud(
+    p: QPainter,
+    rect: QRectF,
+    profile: Profile,
+    snapshot: EngineSnapshot,
+    opacity: float = 0.78,
+) -> None:
+    """Render clean, high-contrast ShootingPlus V3 keycap overlays on top of a live MOBA match.
+
+    Designed for instant peripheral readability without obstructing the arena:
+    - Idle state shows compact dark-glass keycap badges (`L1`, `R1`, `R2`, `L2`, `A`, `B`, `X`, `Y`, `LS`).
+    - Active skill press lights up its aim ring, golden RS direction vector, and bright white halo.
+    """
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    p.setOpacity(max(0.15, min(1.0, opacity)))
+
+    def to_pt(nx: float, ny: float) -> QPointF:
+        return QPointF(rect.left() + nx * rect.width(), rect.top() + ny * rect.height())
+
+    # 1. Compact Left-Stick indicator (subtle ring when idle, glowing thumb dot when moving)
+    if profile.joystick.enabled:
+        j = profile.joystick
+        jc = to_pt(j.x, j.y)
+        r_px = j.radius * rect.height()
+        moving = math.hypot(snapshot.lx, snapshot.ly) > j.deadzone
+        p.setBrush(QBrush(QColor(15, 23, 42, 70 if moving else 45)))
+        p.setPen(QPen(QColor(56, 189, 248, 220 if moving else 135), 2.2 if moving else 1.5))
+        p.drawEllipse(jc, r_px * 0.78, r_px * 0.78)
+
+        kx = jc.x() + snapshot.lx * r_px * 0.65
+        ky = jc.y() + snapshot.ly * r_px * 0.65
+        knob = QPointF(kx, ky)
+        p.setBrush(QBrush(QColor(14, 165, 233, 230) if moving else QColor(15, 23, 42, 195)))
+        p.setPen(QPen(QColor("#ffffff") if moving else QColor("#38bdf8"), 2.0))
+        p.drawEllipse(knob, 16.0, 16.0)
+        p.setPen(QColor("#ffffff"))
+        p.setFont(QFont("Sans Serif", 8, QFont.Weight.Bold))
+        p.drawText(QRectF(knob.x() - 16, knob.y() - 9, 32, 18), Qt.AlignmentFlag.AlignCenter, "LS")
+
+    # 2. Active skill aim ring + golden aim ray (ONLY shown while holding a skill!)
+    if snapshot.active_skill_button:
+        active_map = profile.get_mapping(snapshot.active_skill_button)
+        if active_map is not None and active_map.action == "skill_aim":
+            ac = to_pt(active_map.x, active_map.y)
+            ar_px = active_map.aim_radius * rect.height()
+            p.setBrush(QBrush(QColor(251, 191, 36, 28)))
+            p.setPen(QPen(QColor(251, 191, 36, 210), 2.2, Qt.PenStyle.DashLine))
+            p.drawEllipse(ac, ar_px, ar_px)
+
+    if snapshot.aim_origin and snapshot.aim_target:
+        o_pt = to_pt(*snapshot.aim_origin)
+        t_pt = to_pt(*snapshot.aim_target)
+        aim_pen = QPen(QColor("#fbbf24"), 3.2)
+        aim_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(aim_pen)
+        p.drawLine(o_pt, t_pt)
+        p.setBrush(QBrush(QColor("#fef08a")))
+        p.setPen(QPen(QColor("#f59e0b"), 1.8))
+        p.drawEllipse(t_pt, 7.0, 7.0)
+
+    # 3. Crisp ShootingPlus-style keycap badges for every mapped button
+    for m in profile.mappings:
+        c = to_pt(m.x, m.y)
+        pressed = m.button in snapshot.pressed_buttons
+        is_skill = m.action == "skill_aim"
+        base = QColor(m.display_color)
+        rad = 18.0 if is_skill else 15.0
+
+        # Dark drop shadow halo so white text stays legible over bright game skills
+        p.setBrush(QBrush(QColor(0, 0, 0, 130)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, rad + 3.0, rad + 3.0)
+
+        if pressed:
+            p.setBrush(QBrush(base.lighter(125)))
+            p.setPen(QPen(QColor("#ffffff"), 2.8))
+        else:
+            p.setBrush(QBrush(QColor(15, 23, 42, 215)))
+            p.setPen(QPen(base, 2.3))
+        p.drawEllipse(c, rad, rad)
+
+        short = _short_button_name(m.button)
+        p.setPen(QColor("#ffffff"))
+        p.setFont(QFont("Sans Serif", 9 if len(short) <= 2 else 8, QFont.Weight.Bold))
+        p.drawText(QRectF(c.x() - rad, c.y() - 10, rad * 2, 20), Qt.AlignmentFlag.AlignCenter, short)
+
+        # Tiny RS dot on skill_aim buttons so user remembers to aim with Right Stick
+        if is_skill:
+            rs_rect = QRectF(c.x() + rad - 8, c.y() - rad - 5, 20, 12)
+            p.setBrush(QBrush(QColor("#fbbf24") if pressed else QColor(15, 23, 42, 225)))
+            p.setPen(QPen(QColor("#fbbf24"), 1.1))
+            p.drawRoundedRect(rs_rect, 3.0, 3.0)
+            p.setPen(QColor("#0f172a") if pressed else QColor("#fbbf24"))
+            p.setFont(QFont("Sans Serif", 6, QFont.Weight.Bold))
+            p.drawText(rs_rect, Qt.AlignmentFlag.AlignCenter, "RS")
+
+    p.restore()
+

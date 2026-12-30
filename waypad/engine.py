@@ -301,7 +301,7 @@ class MobaMapperEngine:
                 self._joy_active = True
                 if cfg.initial_touch_center:
                     pt = self.touch.touch_down(JOYSTICK_SLOT, cfg.x, cfg.y, tag="LS")
-                    self._joy_pending_drag_at = self._clock() + 0.008
+                    self._joy_pending_drag_at = self._clock() + 0.004
                     self.add_log(f"LS START -> Touch DOWN slot=0 ({pt.ux}, {pt.uy})")
                 else:
                     tx, ty = self.profile.viewport.offset_by_radius(
@@ -311,6 +311,9 @@ class MobaMapperEngine:
                     self._joy_pending_drag_at = None
                     self.add_log(f"LS START -> Touch DOWN slot=0 ({pt.ux}, {pt.uy})")
             elif self._joy_pending_drag_at is None:
+                self._move_joystick_to_current()
+            elif self._clock() >= self._joy_pending_drag_at:
+                self._joy_pending_drag_at = None
                 self._move_joystick_to_current()
         else:
             if self._joy_active:
@@ -337,6 +340,12 @@ class MobaMapperEngine:
         top = self._top_active_skill()
         if top is not None:
             self._release_camera_pan()
+            if not top.aim_engaged:
+                delay_s = max(0.0, top.mapping.aim_start_delay_ms / 1000.0)
+                if self._clock() - top.pressed_at >= delay_s:
+                    top.aim_engaged = True
+                    self._apply_aim_to_skill(top, step_from_center=True)
+                    return
             if top.aim_engaged:
                 self._apply_aim_to_skill(top)
             return

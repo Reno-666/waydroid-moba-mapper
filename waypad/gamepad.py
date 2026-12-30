@@ -310,6 +310,51 @@ class GamepadEventDecoder:
 
         return out
 
+    def decode_batch(self, raw_events) -> list[GamepadEvent]:
+        """Decode a batch of raw evdev events, coalescing per-frame stick/trigger moves.
+
+        Eliminates X-then-Y stair-stepping and halves redundant touch_move packets on
+        250–1000 Hz controllers (DualShock 4 / DualSense / Xbox) while preserving every
+        button press/release edge in exact order.
+        """
+        e = self._e
+        out: list[GamepadEvent] = []
+        pending_ls: GamepadEvent | None = None
+        pending_rs: GamepadEvent | None = None
+        pending_trig: dict[str, GamepadEvent] = {}
+
+        def _flush_axes() -> None:
+            nonlocal pending_ls, pending_rs
+            if pending_ls is not None:
+                out.append(pending_ls)
+                pending_ls = None
+            if pending_rs is not None:
+                out.append(pending_rs)
+                pending_rs = None
+            if pending_trig:
+                out.extend(pending_trig.values())
+                pending_trig.clear()
+
+        for raw_ev in raw_events:
+            if raw_ev.type == e.EV_SYN and raw_ev.code == e.SYN_REPORT:
+                _flush_axes()
+                continue
+            for ev in self.decode(raw_ev.type, raw_ev.code, raw_ev.value):
+                if ev.kind == "left_stick":
+                    pending_ls = ev
+                elif ev.kind == "right_stick":
+                    pending_rs = ev
+                elif ev.kind == "trigger":
+                    pending_trig[ev.button] = ev
+                else:
+                    # Flush latest stick/trigger state right before any button edge so
+                    # skill press/release always sees the exact concurrent stick vector!
+                    _flush_axes()
+                    out.append(ev)
+
+        _flush_axes()
+        return out
+
 
 class GamepadReaderThread(threading.Thread):
     """Background evdev polling loop with exclusive EVIOCGRAB and clean disconnect handling."""
@@ -385,12 +430,11 @@ class GamepadReaderThread(threading.Thread):
                 )
 
             while not self._stop_event.is_set():
-                r, _, _ = select.select([dev.fd], [], [], 0.05)
+                r, _, _ = select.select([dev.fd], [], [], 0.02)
                 if not r:
                     continue
-                for raw_ev in dev.read():
-                    for logical_ev in decoder.decode(raw_ev.type, raw_ev.code, raw_ev.value):
-                        self.on_event(logical_ev)
+                for logical_ev in decoder.decode_batch(dev.read()):
+                    self.on_event(logical_ev)
         except OSError as exc:
             if not self._stop_event.is_set():
                 msg = f"Mất kết nối tay cầm ({self.device_path}): {exc}"

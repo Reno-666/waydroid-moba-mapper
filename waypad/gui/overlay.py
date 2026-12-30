@@ -125,7 +125,13 @@ class WaydroidOverlayWindow(QWidget):
             | Qt.WindowType.Tool
         )
         if enabled:
-            flags |= Qt.WindowType.WindowTransparentForInput
+            flags |= (
+                Qt.WindowType.WindowTransparentForInput
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        else:
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self.setWindowFlags(flags)
         self.show()
         self.canvas.update()

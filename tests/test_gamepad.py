@@ -107,3 +107,25 @@ def test_signed_zero_resting_trigger_does_not_stick_pressed() -> None:
     assert all(ev.kind != "button" for ev in evs)
     assert dec.l2_val == 0.0
 
+
+def test_decode_batch_coalesces_sticks_and_preserves_button_edges() -> None:
+    from types import SimpleNamespace
+
+    dec = GamepadEventDecoder(_xbox_axes(), has_rx_ry=True, has_analog_triggers=True)
+    raw = [
+        SimpleNamespace(type=e.EV_ABS, code=e.ABS_X, value=16000),
+        SimpleNamespace(type=e.EV_ABS, code=e.ABS_Y, value=-24000),
+        SimpleNamespace(type=e.EV_SYN, code=e.SYN_REPORT, value=0),
+        SimpleNamespace(type=e.EV_ABS, code=e.ABS_RX, value=20000),
+        SimpleNamespace(type=e.EV_ABS, code=e.ABS_RY, value=10000),
+        SimpleNamespace(type=e.EV_KEY, code=e.BTN_TL, value=1),
+        SimpleNamespace(type=e.EV_SYN, code=e.SYN_REPORT, value=0),
+    ]
+    evs = dec.decode_batch(raw)
+    # 1 coalesced LS move + 1 coalesced RS move + 1 L1 press = 3 events instead of 5!
+    assert len(evs) == 3
+    assert evs[0].kind == "left_stick" and evs[0].x > 0.4 and evs[0].y < -0.7
+    assert evs[1].kind == "right_stick" and evs[1].x > 0.5 and evs[1].y > 0.2
+    assert evs[2].kind == "button" and evs[2].button == "L1" and evs[2].pressed
+
+

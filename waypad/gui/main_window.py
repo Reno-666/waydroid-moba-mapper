@@ -50,6 +50,7 @@ from waypad.engine import EngineSnapshot, MobaMapperEngine
 from waypad.gamepad import GamepadEvent, GamepadInfo, GamepadReaderThread, list_gamepads
 from waypad.gui.canvas import MappingCanvas, NodeKind
 from waypad.gui.overlay import WaydroidOverlayWindow
+from waypad.gui.wayland_hud import WaylandLayerHud, WaylandLayerShellUnsupported
 from waypad.uinput_touch import BaseTouchBackend, MockTouchDevice, UInputTouchDevice
 from waypad.waydroid_touch import WaydroidDirectTouchDevice
 
@@ -261,6 +262,7 @@ class MainWindow(QMainWindow):
         self._engine: MobaMapperEngine | None = None
         self._reader: GamepadReaderThread | None = None
         self._overlay: WaydroidOverlayWindow | None = None
+        self._wayland_hud: WaylandLayerHud | None = None
         self._updating_ui = False
         self._alert_callback = None
 
@@ -355,10 +357,10 @@ class MainWindow(QMainWindow):
         self.btn_update.clicked.connect(self._run_github_update)
         tb.addWidget(self.btn_update)
 
-        self.btn_overlay = QPushButton("🪟 Overlay")
+        self.btn_overlay = QPushButton("👁 Hiện nút")
         self.btn_overlay.setObjectName("accentBtn")
-        self.btn_overlay.setToolTip("Mở lớp phủ trong suốt đè trực tiếp lên cửa sổ Waydroid")
-        self.btn_overlay.clicked.connect(self._toggle_overlay)
+        self.btn_overlay.setToolTip("Hiện/ẩn các nút L1/L2/R1/R2/A/B/X/Y xuyên chuột ngay trên màn hình game Waydroid")
+        self.btn_overlay.clicked.connect(self._toggle_play_hud)
         tb.addWidget(self.btn_overlay)
 
         self.btn_start = QPushButton("▶ BẮT ĐẦU MAP")
@@ -656,11 +658,20 @@ class MainWindow(QMainWindow):
         btn_auto_res.clicked.connect(self._detect_screen_resolution)
         vf.addRow(btn_auto_res)
 
+        self.chk_show_hud = QCheckBox("Tự hiện nút trên màn hình khi chơi")
+        self.chk_show_hud.setToolTip("Tự động hiện các vòng phím L1/L2/R1/R2/A/B/X/Y xuyên chuột đè lên game Waydroid khi bấm Bắt đầu")
+        self.chk_show_hud.toggled.connect(self._apply_global_settings)
+        vf.addRow(self.chk_show_hud)
+
         self.spin_overlay_alpha = QDoubleSpinBox()
-        self.spin_overlay_alpha.setRange(0.10, 1.00)
+        self.spin_overlay_alpha.setRange(0.15, 1.00)
         self.spin_overlay_alpha.setSingleStep(0.05)
         self.spin_overlay_alpha.valueChanged.connect(self._apply_global_settings)
-        vf.addRow("Độ mờ Overlay:", self.spin_overlay_alpha)
+        vf.addRow("Độ rõ nút HUD:", self.spin_overlay_alpha)
+
+        btn_edit_overlay = QPushButton("🪟 Kéo chỉnh vị trí nút trên game")
+        btn_edit_overlay.clicked.connect(self._toggle_edit_overlay)
+        vf.addRow(btn_edit_overlay)
 
         lay.addWidget(vp_group)
         lay.addStretch(1)
@@ -766,6 +777,8 @@ class MainWindow(QMainWindow):
             self.canvas.set_profile(self.profile)
             if self._overlay:
                 self._overlay.set_profile(self.profile)
+            if self._wayland_hud and not self._wayland_hud.closed:
+                self._wayland_hud.set_profile(self.profile)
             if self._engine:
                 self._engine.set_profile(self.profile)
             if self._demo_engine:
@@ -967,6 +980,7 @@ class MainWindow(QMainWindow):
             self.chk_dinput_rs.setChecked(self.profile.gamepad.swap_dinput_right_stick)
             self.spin_dw.setValue(self.profile.viewport.desktop_width)
             self.spin_dh.setValue(self.profile.viewport.desktop_height)
+            self.chk_show_hud.setChecked(self.profile.gamepad.show_hud_on_start)
             self.spin_overlay_alpha.setValue(self.profile.gamepad.overlay_opacity)
         finally:
             self._updating_ui = False
@@ -1014,6 +1028,8 @@ class MainWindow(QMainWindow):
         self.canvas.update()
         if self._overlay:
             self._overlay.canvas.update()
+        if self._wayland_hud and not self._wayland_hud.closed:
+            self._wayland_hud.mark_dirty()
 
     def _apply_global_settings(self) -> None:
         if self._updating_ui:
@@ -1028,7 +1044,7 @@ class MainWindow(QMainWindow):
         self.profile.cancel_zone.slide_duration_ms = self.spin_cancel_ms.value()
         self.profile.gamepad.trigger_press_threshold = round(self.spin_trig_press.value(), 2)
         self.profile.gamepad.trigger_release_threshold = max(
-            0.05, round(self.profile.gamepad.trigger_press_threshold - 0.15, 2)
+            0.05, round(self.profile.gamepad.trigger_press_threshold * 0.45, 2)
         )
         self.profile.gamepad.swap_dinput_right_stick = self.chk_dinput_rs.isChecked()
 
@@ -1038,13 +1054,18 @@ class MainWindow(QMainWindow):
         self.profile.viewport.desktop_height = dh
         self.profile.viewport.width = dw
         self.profile.viewport.height = dh
+        self.profile.gamepad.show_hud_on_start = self.chk_show_hud.isChecked()
         self.profile.gamepad.overlay_opacity = round(self.spin_overlay_alpha.value(), 2)
 
         if self._touch_backend:
             self._touch_backend.set_viewport(self.profile.viewport)
         self.canvas.update()
         if self._overlay:
+            if not self._overlay.canvas.edit_mode:
+                self._overlay.canvas.hud_opacity = self.profile.gamepad.overlay_opacity
             self._overlay.canvas.update()
+        if self._wayland_hud and not self._wayland_hud.closed:
+            self._wayland_hud.mark_dirty()
 
     def _add_new_button(self) -> None:
         used = {m.button for m in self.profile.mappings}
@@ -1239,8 +1260,15 @@ class MainWindow(QMainWindow):
         self._reader.start()
         self._running = True
         self._set_start_button_state("running")
+
+        hud_tag = ""
+        if self.profile.gamepad.show_hud_on_start and not self._is_play_hud_active():
+            hud_mode = self._open_play_hud()
+            if hud_mode:
+                hud_tag = f" • HUD={hud_mode}"
+
         grab_tag = "Grab=BẬT" if self.profile.gamepad.grab_gamepad else "Grab=TẮT"
-        self.status.showMessage(f"ĐANG CHẠY • {backend_label} • {grab_tag} • Tay cầm: {device_path}")
+        self.status.showMessage(f"ĐANG CHẠY • {backend_label} • {grab_tag}{hud_tag} • Tay cầm: {device_path}")
 
     def _on_connect_err(self, backend_mode: str, device_path: str, error_msg: str) -> None:
         self._connecting = False
@@ -1287,6 +1315,7 @@ class MainWindow(QMainWindow):
             self._touch_backend.close()
             self._touch_backend = None
 
+        self._close_play_hud()
         self._set_start_button_state("idle")
         self.canvas.set_snapshot(EngineSnapshot())
         if self._overlay:
@@ -1297,7 +1326,68 @@ class MainWindow(QMainWindow):
         self._stop_mapper()
         self._show_alert(f"Lỗi tay cầm: {message}", level="error")
 
-    def _toggle_overlay(self) -> None:
+    # ------------------------------------------------------------------
+    # On-Screen Button HUD (Wayland Layer-Shell + Qt Fallback) & Edit Overlay
+    # ------------------------------------------------------------------
+    def _is_play_hud_active(self) -> bool:
+        if self._wayland_hud is not None and not self._wayland_hud.closed:
+            return True
+        if self._overlay is not None and self._overlay.isVisible() and not self._overlay.canvas.edit_mode:
+            return True
+        return False
+
+    def _open_play_hud(self) -> str:
+        """Show click-through always-on-top ShootingPlus button HUD over Waydroid."""
+        self._close_play_hud()
+        if self._overlay is not None and self._overlay.isVisible():
+            self._overlay.close()
+            self._overlay = None
+
+        # 1. Native Wayland Layer-Shell OVERLAY (works above fullscreen Waydroid on KDE 6, Hyprland, Sway)
+        try:
+            self._wayland_hud = WaylandLayerHud(self.profile)
+            self.btn_overlay.setText("👁 Ẩn nút")
+            if self._engine:
+                self._engine.add_log(
+                    f"Đã bật HUD nút trên màn hình (Wayland Layer-Shell {self._wayland_hud.width}x{self._wayland_hud.height})"
+                )
+            return "Wayland Layer"
+        except WaylandLayerShellUnsupported:
+            self._wayland_hud = None
+        except Exception:
+            self._wayland_hud = None
+
+        # 2. Fallback: Qt click-through overlay (works on X11 / GNOME)
+        self._overlay = WaydroidOverlayWindow(self.profile)
+        self._overlay.save_requested.connect(self._save_profile)
+        self._overlay.canvas.profile_modified.connect(self._sync_inspector_from_profile)
+        self._overlay.canvas.profile_modified.connect(self.canvas.update)
+        self._overlay.closed.connect(self._on_overlay_closed)
+        self._overlay.set_click_through(True)
+        self.btn_overlay.setText("👁 Ẩn nút")
+        if self._engine:
+            self._engine.add_log("Đã bật HUD nút trên màn hình (Qt Overlay xuyên chuột)")
+        return "Qt Overlay"
+
+    def _close_play_hud(self) -> None:
+        if self._wayland_hud is not None:
+            self._wayland_hud.close()
+            self._wayland_hud = None
+        if self._overlay is not None and not self._overlay.canvas.edit_mode:
+            self._overlay.close()
+            self._overlay = None
+        self.btn_overlay.setText("👁 Hiện nút")
+
+    def _toggle_play_hud(self) -> None:
+        if self._is_play_hud_active():
+            self._close_play_hud()
+            self.status.showMessage("Đã ẩn nút HUD trên màn hình.")
+        else:
+            mode = self._open_play_hud()
+            self.status.showMessage(f"Đang hiện nút HUD xuyên chuột trên màn hình ({mode}).")
+
+    def _toggle_edit_overlay(self) -> None:
+        self._close_play_hud()
         if self._overlay is not None and self._overlay.isVisible():
             self._overlay.close()
             self._overlay = None
@@ -1308,10 +1398,12 @@ class MainWindow(QMainWindow):
         self._overlay.canvas.profile_modified.connect(self.canvas.update)
         self._overlay.closed.connect(self._on_overlay_closed)
         self._overlay.show()
-        self.status.showMessage("Đã mở Overlay lên trên cửa sổ Waydroid.")
+        self.status.showMessage("Đã mở Overlay kéo chỉnh nút trên Waydroid.")
 
     def _on_overlay_closed(self) -> None:
         self._overlay = None
+        if self._wayland_hud is None or self._wayland_hud.closed:
+            self.btn_overlay.setText("👁 Hiện nút")
 
     def _toggle_demo(self) -> None:
         if self._demo_active:
@@ -1375,6 +1467,13 @@ class MainWindow(QMainWindow):
         elif self._running and self._engine:
             snap = self._engine.get_snapshot()
 
+        if self._wayland_hud is not None:
+            if self._wayland_hud.closed:
+                self._wayland_hud = None
+                self.btn_overlay.setText("👁 Hiện nút")
+            else:
+                self._wayland_hud.update_snapshot(snap if snap is not None else EngineSnapshot())
+
         if snap is None:
             return
 
@@ -1408,6 +1507,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._closing = True
         self._stop_mapper()
+        self._close_play_hud()
         if self._overlay:
             self._overlay.close()
         super().closeEvent(event)
