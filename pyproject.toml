@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waypad-moba"
+version = "1.0.0"
+description = "ShootingPlus V3-style Gamepad-to-Touch MOBA mapper for Waydroid on Linux (L1/L2/R1/R2 + Right-Stick Skill Aim)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "evdev>=1.7.0",
+    "PyQt6>=6.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+waypad-moba = "waypad.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["waypad*"]

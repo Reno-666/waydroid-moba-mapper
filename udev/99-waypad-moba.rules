@@ -1,0 +1,2 @@
+# Cho phép nhóm 'input' tạo màn hình cảm ứng ảo (/dev/uinput) không cần root
+KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
