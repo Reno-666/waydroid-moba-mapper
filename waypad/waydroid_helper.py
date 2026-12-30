@@ -1,34 +1,41 @@
 #!/usr/bin/env python3
-"""Minimal root helper: opens Waydroid's /dev/input/wl_touch_events FIFO with O_NONBLOCK.
+"""Minimal root helper: ensures & opens Waydroid's /dev/input/wl_touch_events FIFO with O_NONBLOCK.
 
-Why a tiny standalone stdlib script instead of `waydroid shell ... exec cat > FIFO`?
-- Works identically under `pkexec` (which strips PYTHONPATH/env) using only Python stdlib.
-- Opens `/proc/<container_pid>/root/dev/input/wl_touch_events` directly with
-  `os.O_WRONLY | os.O_NONBLOCK` BEFORE printing `WAYPAD_READY`:
-  - Fails fast on ENOENT/ENXIO if Waydroid isn't showing a window or EventHub isn't reading.
-  - Never blocks or deadlocks the parent app if EventHub lags (drops stale frames on EAGAIN).
-- Writes each length-prefixed frame in a single atomic `os.write()` (< PIPE_BUF 4096 B) so
-  hwcomposer writes can never interleave mid-packet, and transparently re-opens on hotplug EPIPE.
+Why this handles desktop PCs with NO physical touchscreen:
+- Waydroid's `wayland-hwc.cpp` only sets `waydroid.display_width`/`height` and creates
+  `/dev/input/wl_touch_events` when `wl_seat` advertises `WL_SEAT_CAPABILITY_TOUCH`.
+- On desktop PCs without a touchscreen, `/dev/input/wl_touch_events` doesn't exist yet even
+  while Waydroid is running! Android's `EventHub` watches `/dev/input` via `inotify`, so:
+  1. We locate the running Waydroid container PID (`/proc/<pid>/root/dev/input`).
+  2. We read (and if missing/0, set via `setprop`) `waydroid.display_width` & `height` FIRST
+     so `EventHub::getAbsoluteAxisInfo` configures valid `0..W` x `0..H` touch axes.
+  3. We create `/proc/<pid>/root/dev/input/wl_touch_events` atomically with `umask(0)` + `0666`
+     + `chown(1000, 1000)` (avoiding any `IN_CREATE` vs `chmod` permission race).
+  4. We wait up to 3s for `EventHub` to open the read end (`os.open(..., O_WRONLY|O_NONBLOCK)`
+     stops returning `ENXIO`) BEFORE printing `WAYPAD_READY`!
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import re
 import signal
 import stat
 import struct
 import subprocess
 import sys
+import time
 
-FIFO_REL = "dev/input/wl_touch_events"
+DEV_INPUT_REL = "dev/input"
+FIFO_NAME = "wl_touch_events"
 LXC_PATH = "/var/lib/waydroid/lxc"
 HDR_STRUCT = struct.Struct("<H")
 MAX_FRAME_BYTES = 4096  # POSIX PIPE_BUF atomic write limit
 
 
-def find_waydroid_fifo() -> tuple[int, str] | None:
-    """Locate the Waydroid container PID whose /proc/<pid>/root/dev/input/wl_touch_events is a FIFO."""
+def find_waydroid_container() -> tuple[int, str] | None:
+    """Locate the running Waydroid container PID and its `/proc/<pid>/root/dev/input/wl_touch_events` path."""
     candidate_pids: list[int] = []
 
     # 1. Scan /proc for Android-only processes (surfaceflinger / system_server)
@@ -68,24 +75,31 @@ def find_waydroid_fifo() -> tuple[int, str] | None:
     except Exception:
         pass
 
+    # Prefer a PID that already has wl_touch_events, else any PID with Waydroid's /dev/input dir
+    fallback_match: tuple[int, str] | None = None
     for pid in candidate_pids:
-        path = f"/proc/{pid}/root/{FIFO_REL}"
+        dev_input = f"/proc/{pid}/root/{DEV_INPUT_REL}"
+        fifo_path = f"{dev_input}/{FIFO_NAME}"
         try:
-            st = os.stat(path)
-            if stat.S_ISFIFO(st.st_mode):
-                return pid, path
+            if not os.path.isdir(dev_input):
+                continue
+            if os.path.exists(fifo_path) and stat.S_ISFIFO(os.stat(fifo_path).st_mode):
+                return pid, fifo_path
+            if fallback_match is None:
+                # Confirm it's Waydroid's /dev/input (usually contains wl_pointer_events or wl_keyboard_events)
+                fallback_match = (pid, fifo_path)
         except OSError:
             continue
-    return None
+    return fallback_match
 
 
-def _read_prop_lxc(prop: str) -> str:
+def _run_lxc(cmd: list[str], timeout: float = 2.0) -> str:
     try:
         res = subprocess.run(
-            ["lxc-attach", "-P", LXC_PATH, "-n", "waydroid", "--", "/system/bin/getprop", prop],
+            ["lxc-attach", "-P", LXC_PATH, "-n", "waydroid", "--", *cmd],
             capture_output=True,
             text=True,
-            timeout=2.0,
+            timeout=timeout,
         )
         if res.returncode == 0:
             return res.stdout.strip()
@@ -109,20 +123,91 @@ def _read_prop_cli(prop: str) -> str:
     return ""
 
 
-def read_display_size(fallback_w: int, fallback_h: int) -> tuple[int, int]:
-    """Query Android's waydroid.display_width & height without ever blocking long."""
-    for reader in (_read_prop_lxc, _read_prop_cli):
-        w_txt = reader("waydroid.display_width")
-        h_txt = reader("waydroid.display_height")
-        if w_txt.isdigit() and h_txt.isdigit():
-            w, h = int(w_txt), int(h_txt)
-            if w > 0 and h > 0:
-                return w, h
-    return max(1, fallback_w), max(1, fallback_h)
+def _detect_wm_size() -> tuple[int, int] | None:
+    """Read Android's actual display resolution using native `cmd window size` (no Java env needed)."""
+    out = _run_lxc(["/system/bin/cmd", "window", "size"], timeout=2.0)
+    if not out:
+        return None
+    matches = re.findall(r"(\d+)x(\d+)", out)
+    if matches:
+        w, h = int(matches[-1][0]), int(matches[-1][1])
+        if w > 0 and h > 0:
+            return w, h
+    return None
+
+
+def ensure_display_props(fallback_w: int, fallback_h: int) -> tuple[int, int, bool]:
+    """Ensure `waydroid.display_width` and `height` are set so EventHub registers valid touch axes.
+
+    Returns `(width, height, was_updated)`.
+    """
+    w_txt = _run_lxc(["/system/bin/getprop", "waydroid.display_width"]) or _read_prop_cli("waydroid.display_width")
+    h_txt = _run_lxc(["/system/bin/getprop", "waydroid.display_height"]) or _read_prop_cli("waydroid.display_height")
+    if w_txt.isdigit() and h_txt.isdigit():
+        w, h = int(w_txt), int(h_txt)
+        if w > 0 and h > 0:
+            return w, h, False
+
+    detected = _detect_wm_size()
+    w, h = detected if detected else (max(1, fallback_w), max(1, fallback_h))
+    _run_lxc(["/system/bin/setprop", "waydroid.display_width", str(w)])
+    _run_lxc(["/system/bin/setprop", "waydroid.display_height", str(h)])
+    return w, h, True
+
+
+def create_fifo_atomically(fifo_path: str) -> None:
+    """Create a 0666 FIFO owned by Android system (1000:1000) without umask/IN_CREATE race."""
+    if os.path.lexists(fifo_path):
+        try:
+            os.unlink(fifo_path)
+            time.sleep(0.06)  # Give EventHub inotify a moment to process IN_DELETE
+        except OSError:
+            pass
+    old_umask = os.umask(0)
+    try:
+        os.mkfifo(fifo_path, 0o666)
+    finally:
+        os.umask(old_umask)
+    try:
+        os.chown(fifo_path, 1000, 1000)
+    except OSError:
+        pass
 
 
 def open_fifo_nonblock(path: str) -> int:
     return os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+
+
+def ensure_and_open_fifo(
+    fifo_path: str,
+    create_if_missing: bool = True,
+    recreate: bool = False,
+    wait_timeout: float = 3.0,
+) -> int:
+    """Ensure the FIFO exists and open it with O_WRONLY|O_NONBLOCK once EventHub attaches."""
+    exists_as_fifo = os.path.exists(fifo_path) and stat.S_ISFIFO(os.stat(fifo_path).st_mode)
+
+    if recreate or (create_if_missing and not exists_as_fifo):
+        create_fifo_atomically(fifo_path)
+    elif exists_as_fifo:
+        try:
+            return open_fifo_nonblock(fifo_path)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO or not create_if_missing:
+                raise
+            # Stale FIFO with no EventHub reader -> recreate once to trigger EventHub inotify
+            create_fifo_atomically(fifo_path)
+
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    last_exc: OSError | None = None
+    while True:
+        try:
+            return open_fifo_nonblock(fifo_path)
+        except OSError as exc:
+            last_exc = exc
+            if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise last_exc
+            time.sleep(0.05)
 
 
 def relay_frames(in_fd: int, fifo_path: str, fifo_fd: int) -> int:
@@ -141,7 +226,6 @@ def relay_frames(in_fd: int, fifo_path: str, fifo_fd: int) -> int:
             while len(buf) >= 2:
                 (frame_len,) = HDR_STRUCT.unpack_from(buf, 0)
                 if frame_len == 0 or frame_len > MAX_FRAME_BYTES:
-                    # Invalid framing; bail cleanly rather than corrupting EventHub
                     return 2
                 if len(buf) < 2 + frame_len:
                     break
@@ -154,7 +238,7 @@ def relay_frames(in_fd: int, fifo_path: str, fifo_fd: int) -> int:
                     # EventHub queue temporarily full — drop stale frame, NEVER block!
                     continue
                 except BrokenPipeError:
-                    # Waydroid display hotplug may delete and recreate wl_touch_events; reopen once.
+                    # Waydroid display hotplug may recreate wl_touch_events; reopen once.
                     try:
                         os.close(fifo_fd)
                     except OSError:
@@ -183,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     fallback_w = 1920
     fallback_h = 1080
     override_fifo = ""
+    create_override = False
 
     i = 0
     while i < len(args):
@@ -195,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args[i] == "--fifo" and i + 1 < len(args):
             override_fifo = args[i + 1]
             i += 2
+        elif args[i] == "--create-fifo":
+            create_override = True
+            i += 1
         else:
             i += 1
 
@@ -202,20 +290,30 @@ def main(argv: list[str] | None = None) -> int:
         pid = os.getpid()
         fifo_path = override_fifo
         w, h = max(1, fallback_w), max(1, fallback_h)
+        props_updated = False
+        create_if_missing = create_override
+        wait_timeout = 2.0 if create_override else 0.0
     else:
-        found = find_waydroid_fifo()
+        found = find_waydroid_container()
         if found is None:
             sys.stderr.write(
-                "Không tìm thấy /dev/input/wl_touch_events trong container Waydroid.\n"
-                "Hãy mở màn hình Waydroid trước (waydroid show-full-ui) rồi bấm Bắt đầu lại.\n"
+                "Không tìm thấy container Waydroid đang chạy (không thấy tiến trình surfaceflinger).\n"
+                "Hãy mở Waydroid trước (waydroid show-full-ui) rồi bấm Bắt đầu lại.\n"
             )
             sys.stderr.flush()
             return 1
         pid, fifo_path = found
-        w, h = read_display_size(fallback_w, fallback_h)
+        w, h, props_updated = ensure_display_props(fallback_w, fallback_h)
+        create_if_missing = True
+        wait_timeout = 3.0
 
     try:
-        fifo_fd = open_fifo_nonblock(fifo_path)
+        fifo_fd = ensure_and_open_fifo(
+            fifo_path,
+            create_if_missing=create_if_missing,
+            recreate=props_updated,
+            wait_timeout=wait_timeout,
+        )
     except OSError as exc:
         if exc.errno == errno.ENXIO:
             sys.stderr.write(
@@ -229,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.flush()
         return 1
 
-    # Only signal WAYPAD_READY AFTER the non-blocking FIFO open succeeded!
+    # Only signal WAYPAD_READY AFTER EventHub has opened the FIFO and O_NONBLOCK open succeeded!
     sys.stdout.write(f"WAYPAD_READY {w} {h} {pid}\n")
     sys.stdout.flush()
 

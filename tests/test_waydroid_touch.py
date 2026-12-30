@@ -184,3 +184,51 @@ def test_nonblocking_write_never_freezes_when_fifo_stalls(tmp_path) -> None:
     finally:
         os.close(reader_fd)
 
+
+def test_helper_creates_missing_fifo_and_waits_for_eventhub_reader(tmp_path) -> None:
+    """Simulates a desktop PC with no physical touchscreen: wl_touch_events does not exist yet,
+    waydroid_helper creates it atomically (0666), and connects as soon as EventHub's inotify opens it."""
+    import os
+    import stat
+    import subprocess
+    import sys
+    import threading
+    import time
+    from waypad.waydroid_touch import HELPER_SCRIPT
+
+    fifo = tmp_path / "wl_touch_events"
+    assert not fifo.exists()
+
+    opened_reader: list[int] = []
+
+    def _simulate_eventhub_inotify() -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if fifo.exists() and stat.S_ISFIFO(os.stat(fifo).st_mode):
+                opened_reader.append(os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK))
+                return
+            time.sleep(0.02)
+
+    th = threading.Thread(target=_simulate_eventhub_inotify, daemon=True)
+    th.start()
+
+    proc = subprocess.Popen(
+        [sys.executable, str(HELPER_SCRIPT), "--fifo", str(fifo), "--create-fifo", "--fallback-width", "1920", "--fallback-height", "1080"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+        assert ready.startswith("WAYPAD_READY 1920 1080")
+        assert (os.stat(fifo).st_mode & 0o777) == 0o666
+    finally:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+        th.join(timeout=1.0)
+        for fd in opened_reader:
+            os.close(fd)
+
+
