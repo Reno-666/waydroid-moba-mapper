@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
@@ -13,6 +16,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -33,6 +37,7 @@ from PyQt6.QtWidgets import (
 )
 
 from waypad import __app_name__, __version__
+from waypad.__main__ import update_from_github
 from waypad.config import (
     LOGICAL_BUTTONS,
     USER_PROFILES_DIR,
@@ -225,6 +230,10 @@ class MainWindow(QMainWindow):
     """WayPad MOBA Studio window."""
 
     _gamepad_error_signal = pyqtSignal(str)
+    _connect_ok_signal = pyqtSignal(object, str, str)   # (backend, backend_label, device_path)
+    _connect_err_signal = pyqtSignal(str, str, str)     # (backend_mode, device_path, error_msg)
+    _backend_disconnect_signal = pyqtSignal(str)
+    _update_done_signal = pyqtSignal(bool, str)
 
     def __init__(self, initial_profile_path: Path | None = None) -> None:
         super().__init__()
@@ -245,11 +254,15 @@ class MainWindow(QMainWindow):
         # Runtime engine / hardware state
         self._gamepads: list[GamepadInfo] = []
         self._running = False
+        self._connecting = False
+        self._updating_repo = False
+        self._closing = False
         self._touch_backend: BaseTouchBackend | None = None
         self._engine: MobaMapperEngine | None = None
         self._reader: GamepadReaderThread | None = None
         self._overlay: WaydroidOverlayWindow | None = None
         self._updating_ui = False
+        self._alert_callback = None
 
         # Interactive built-in Demo Animation state (allows testing L1+RS aim visually without hardware!)
         self._demo_active = False
@@ -257,7 +270,12 @@ class MainWindow(QMainWindow):
         self._demo_touch: MockTouchDevice | None = None
         self._demo_engine: MobaMapperEngine | None = None
 
-        self._gamepad_error_signal.connect(self._on_gamepad_error)
+        queued = Qt.ConnectionType.QueuedConnection
+        self._gamepad_error_signal.connect(self._on_gamepad_error, queued)
+        self._connect_ok_signal.connect(self._on_connect_ok, queued)
+        self._connect_err_signal.connect(self._on_connect_err, queued)
+        self._backend_disconnect_signal.connect(self._on_backend_disconnect, queued)
+        self._update_done_signal.connect(self._on_update_done, queued)
 
         self._build_ui()
         self._refresh_devices()
@@ -285,28 +303,30 @@ class MainWindow(QMainWindow):
         top_bar.setObjectName("topBar")
         top_bar.setStyleSheet("background-color: #0f172a; border-bottom: 1px solid #1e293b;")
         tb = QHBoxLayout(top_bar)
-        tb.setContentsMargins(14, 10, 14, 10)
-        tb.setSpacing(10)
+        tb.setContentsMargins(12, 10, 12, 10)
+        tb.setSpacing(8)
 
-        title = QLabel("🎮 WayPad MOBA")
-        title.setStyleSheet("font-size: 16px; font-weight: 800; color: #38bdf8; border: none;")
+        title = QLabel(f"🎮 WayPad MOBA")
+        title.setStyleSheet("font-size: 15px; font-weight: 800; color: #38bdf8; border: none;")
         tb.addWidget(title)
 
         tb.addWidget(QLabel("Tay cầm:"))
         self.device_combo = QComboBox()
-        self.device_combo.setMinimumWidth(210)
+        self.device_combo.setMinimumWidth(175)
         tb.addWidget(self.device_combo)
 
         btn_rescan = QPushButton("↻")
+        btn_rescan.setAccessibleName("Quét lại tay cầm")
         btn_rescan.setToolTip("Quét lại tay cầm đang kết nối")
-        btn_rescan.setFixedWidth(34)
+        btn_rescan.setFixedSize(32, 32)
+        btn_rescan.setStyleSheet("padding: 0px; font-size: 15px;")
         btn_rescan.clicked.connect(self._refresh_devices)
         tb.addWidget(btn_rescan)
 
-        tb.addSpacing(6)
+        tb.addSpacing(4)
         tb.addWidget(QLabel("Profile:"))
         self.profile_combo = QComboBox()
-        self.profile_combo.setMinimumWidth(190)
+        self.profile_combo.setMinimumWidth(165)
         self.profile_combo.currentIndexChanged.connect(self._on_profile_selected)
         tb.addWidget(self.profile_combo)
 
@@ -320,18 +340,24 @@ class MainWindow(QMainWindow):
 
         tb.addStretch(1)
 
-        btn_bg = QPushButton("🖼 Ảnh nền Game")
+        btn_bg = QPushButton("🖼 Ảnh nền")
         btn_bg.setToolTip("Nạp ảnh chụp màn hình game (Liên Quân / Tốc Chiến / MLBB) để căn tọa độ chuẩn từng pixel")
         btn_bg.clicked.connect(self._choose_background)
         tb.addWidget(btn_bg)
 
-        self.btn_demo = QPushButton("▶ Demo Ngắm Chiêu")
+        self.btn_demo = QPushButton("▶ Demo")
         self.btn_demo.setToolTip("Chạy mô phỏng L1/R2 + Analog Phải xoay chiêu trực tiếp trên màn hình")
         self.btn_demo.clicked.connect(self._toggle_demo)
         tb.addWidget(self.btn_demo)
 
-        self.btn_overlay = QPushButton("🪟 Overlay Waydroid")
+        self.btn_update = QPushButton("⬇ Cập nhật")
+        self.btn_update.setToolTip("Tự động tải bản sửa lỗi mới nhất từ GitHub (git pull)")
+        self.btn_update.clicked.connect(self._run_github_update)
+        tb.addWidget(self.btn_update)
+
+        self.btn_overlay = QPushButton("🪟 Overlay")
         self.btn_overlay.setObjectName("accentBtn")
+        self.btn_overlay.setToolTip("Mở lớp phủ trong suốt đè trực tiếp lên cửa sổ Waydroid")
         self.btn_overlay.clicked.connect(self._toggle_overlay)
         tb.addWidget(self.btn_overlay)
 
@@ -341,6 +367,32 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.btn_start)
 
         outer.addWidget(top_bar)
+
+        # ---- Persistent Dismissible Inline Alert Banner (errors / update feedback) ----
+        self.alert_bar = QFrame(self)
+        self.alert_bar.setVisible(False)
+        ab = QHBoxLayout(self.alert_bar)
+        ab.setContentsMargins(14, 7, 14, 7)
+        ab.setSpacing(10)
+
+        self.alert_label = QLabel("")
+        self.alert_label.setWordWrap(True)
+        self.alert_label.setStyleSheet("background: transparent; border: none; font-weight: 600;")
+        ab.addWidget(self.alert_label, 1)
+
+        self.alert_action_btn = QPushButton("")
+        self.alert_action_btn.setVisible(False)
+        self.alert_action_btn.clicked.connect(self._on_alert_action)
+        ab.addWidget(self.alert_action_btn)
+
+        btn_alert_close = QPushButton("✕")
+        btn_alert_close.setAccessibleName("Đóng thông báo")
+        btn_alert_close.setFixedSize(32, 32)
+        btn_alert_close.setStyleSheet("padding: 0px; font-weight: 700;")
+        btn_alert_close.clicked.connect(self._hide_alert)
+        ab.addWidget(btn_alert_close)
+
+        outer.addWidget(self.alert_bar)
 
         # ---- Main Split View (Canvas left, Inspector right) ----
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1021,66 +1073,160 @@ class MainWindow(QMainWindow):
             self.canvas.update()
 
     # ------------------------------------------------------------------
-    # Start / Stop Real Mapper & Overlay & Demo Mode
+    # Persistent Inline Alert Banner & 1-Click GitHub Updater
     # ------------------------------------------------------------------
+    def _show_alert(
+        self,
+        message: str,
+        level: str = "error",
+        action_text: str = "",
+        action_cb=None,
+    ) -> None:
+        palettes = {
+            "error": ("#450a0a", "#ef4444", "#fecaca"),
+            "warn": ("#451a03", "#f59e0b", "#fde68a"),
+            "success": ("#052e16", "#22c55e", "#bbf7d0"),
+        }
+        bg, border, fg = palettes.get(level, palettes["error"])
+        self.alert_bar.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border-bottom: 1px solid {border}; }}"
+            f"QLabel {{ color: {fg}; background: transparent; border: none; }}"
+        )
+        self.alert_label.setText(message)
+        self._alert_callback = action_cb
+        if action_text and action_cb is not None:
+            self.alert_action_btn.setText(action_text)
+            self.alert_action_btn.setVisible(True)
+        else:
+            self.alert_action_btn.setVisible(False)
+        self.alert_bar.setVisible(True)
+
+    def _hide_alert(self) -> None:
+        self.alert_bar.setVisible(False)
+        self._alert_callback = None
+
+    def _on_alert_action(self) -> None:
+        cb = self._alert_callback
+        self._hide_alert()
+        if cb is not None:
+            cb()
+
+    def _run_github_update(self) -> None:
+        if self._updating_repo:
+            return
+        self._updating_repo = True
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("⏳ Đang tải...")
+        self.status.showMessage("Đang kiểm tra và tải bản cập nhật mới nhất từ GitHub...")
+
+        def _worker() -> None:
+            ok, msg = update_from_github()
+            self._update_done_signal.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True, name="WayPad-GitUpdate").start()
+
+    def _on_update_done(self, ok: bool, message: str) -> None:
+        self._updating_repo = False
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("⬇ Cập nhật")
+        if ok:
+            needs_restart = "khởi động lại" in message.lower()
+            self._show_alert(
+                f"✅ {message}",
+                level="success",
+                action_text="↻ Khởi động lại" if needs_restart else "",
+                action_cb=self._restart_app if needs_restart else None,
+            )
+            self.status.showMessage(message)
+        else:
+            self._show_alert(f"⚠ {message}", level="error")
+            self.status.showMessage("Cập nhật từ GitHub thất bại.")
+
+    def _restart_app(self) -> None:
+        self._stop_mapper()
+        if self._overlay:
+            self._overlay.close()
+        os.execv(sys.executable, [sys.executable, "-m", "waypad"])
+
+    # ------------------------------------------------------------------
+    # Start / Stop Real Mapper (Async — NEVER blocks Qt UI thread!)
+    # ------------------------------------------------------------------
+    def _set_start_button_state(self, state: str) -> None:
+        if state == "connecting":
+            self.btn_start.setEnabled(False)
+            self.btn_start.setText("⏳ Đang kết nối...")
+            self.btn_start.setObjectName("accentBtn")
+        elif state == "running":
+            self.btn_start.setEnabled(True)
+            self.btn_start.setText("⏹ DỪNG MAP")
+            self.btn_start.setObjectName("primaryStop")
+        else:
+            self.btn_start.setEnabled(True)
+            self.btn_start.setText("▶ BẮT ĐẦU MAP")
+            self.btn_start.setObjectName("primaryStart")
+        self.btn_start.style().unpolish(self.btn_start)
+        self.btn_start.style().polish(self.btn_start)
+
     def _toggle_mapper(self) -> None:
+        if self._connecting:
+            return
         if self._running:
             self._stop_mapper()
         else:
             self._start_mapper()
 
-    def _start_mapper(self) -> None:
+    def _start_mapper(self, force_backend: str | None = None) -> None:
+        if self._connecting or self._running:
+            return
         if self._demo_active:
             self._toggle_demo()
 
         device_path = self.device_combo.currentData()
         if not device_path:
-            QMessageBox.warning(
-                self,
-                "Chưa có tay cầm",
-                "Không tìm thấy tay cầm nào trong /dev/input/event*.\n\n"
-                "• Hãy kết nối tay cầm (USB hoặc Bluetooth) rồi bấm nút ↻ để quét lại.\n"
-                "• Hoặc bấm 'Demo Ngắm Chiêu' để xem thử cơ chế L1/L2/R1/R2 + Analog Phải ngay trên màn hình.",
+            self._show_alert(
+                "Chưa thấy tay cầm trong /dev/input/event*. Kết nối tay cầm (USB/Bluetooth) rồi bấm ↻ để quét lại.",
+                level="warn",
             )
             return
 
-        backend_mode = self.profile.gamepad.touch_backend
-        backend_label = ""
-        if backend_mode == "waydroid":
-            try:
-                wd = WaydroidDirectTouchDevice(self.profile.viewport)
-                self._touch_backend = wd
-                backend_label = f"Waydroid Direct ({wd.display_width}x{wd.display_height})"
-            except Exception as exc:
-                ans = QMessageBox.question(
-                    self,
-                    "Không kết nối được Waydroid Direct",
-                    f"{exc}\n\n"
-                    "Bạn có muốn chuyển sang dùng backend dự phòng 'Linux uinput' ngay bây giờ không?\n"
-                    "(Khuyên dùng: mở Waydroid trước rồi bấm Bắt đầu lại để đạt đa điểm ổn định nhất.)",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
-                backend_mode = "uinput"
+        self._hide_alert()
+        backend_mode = force_backend or self.profile.gamepad.touch_backend
+        viewport_copy = self.profile.viewport
 
-        if backend_mode == "uinput":
-            try:
-                self._touch_backend = UInputTouchDevice(self.profile.viewport)
-                backend_label = "Linux uinput MT-B"
-            except Exception as exc:
-                QMessageBox.critical(
-                    self,
-                    "Không thể tạo màn hình cảm ứng ảo (/dev/uinput)",
-                    f"{exc}\n\n"
-                    "Mẹo: Chạy lệnh './install.sh' để tự động cấp quyền /dev/uinput cho user hiện tại "
-                    "(hoặc chạy thử với sudo).",
-                )
-                return
+        self._connecting = True
+        self._set_start_button_state("connecting")
+        self.status.showMessage(
+            "Đang mở kết nối Waydroid Direct (nhập mật khẩu pkexec/sudo nếu được hỏi)..."
+            if backend_mode == "waydroid"
+            else "Đang khởi tạo màn hình cảm ứng ảo Linux uinput..."
+        )
 
-        assert self._touch_backend is not None
+        def _connect_worker() -> None:
+            try:
+                if backend_mode == "waydroid":
+                    backend: BaseTouchBackend = WaydroidDirectTouchDevice(
+                        viewport_copy,
+                        on_disconnect=self._backend_disconnect_signal.emit,
+                    )
+                    label = f"Waydroid Direct ({backend.display_width}x{backend.display_height})"
+                else:
+                    backend = UInputTouchDevice(viewport_copy)
+                    label = "Linux uinput MT-B"
+                self._connect_ok_signal.emit(backend, label, device_path)
+            except Exception as exc:
+                self._connect_err_signal.emit(backend_mode, device_path, str(exc))
+
+        threading.Thread(target=_connect_worker, daemon=True, name="WayPad-Connect").start()
+
+    def _on_connect_ok(self, backend: BaseTouchBackend, backend_label: str, device_path: str) -> None:
+        self._connecting = False
+        if self._closing:
+            backend.close()
+            return
+
+        self._touch_backend = backend
         self._engine = MobaMapperEngine(self.profile, self._touch_backend)
-        self._engine.add_log(f"Khởi động backend: {backend_label}")
+        self._engine.add_log(f"Kết nối thành công: {backend_label}")
         self._engine.start_ticker()
         self._reader = GamepadReaderThread(
             device_path=device_path,
@@ -1092,15 +1238,43 @@ class MainWindow(QMainWindow):
         )
         self._reader.start()
         self._running = True
-        self.btn_start.setText("⏹ DỪNG MAP")
-        self.btn_start.setObjectName("primaryStop")
-        self.btn_start.style().unpolish(self.btn_start)
-        self.btn_start.style().polish(self.btn_start)
+        self._set_start_button_state("running")
         grab_tag = "Grab=BẬT" if self.profile.gamepad.grab_gamepad else "Grab=TẮT"
         self.status.showMessage(f"ĐANG CHẠY • {backend_label} • {grab_tag} • Tay cầm: {device_path}")
 
+    def _on_connect_err(self, backend_mode: str, device_path: str, error_msg: str) -> None:
+        self._connecting = False
+        self._set_start_button_state("idle")
+        first_line = error_msg.replace("\n", " • ")
+        if backend_mode == "waydroid":
+            self._show_alert(
+                f"Không kết nối được Waydroid Direct: {first_line}",
+                level="error",
+                action_text="Dùng uinput dự phòng",
+                action_cb=lambda: self._start_mapper(force_backend="uinput"),
+            )
+            self.status.showMessage("Kết nối Waydroid Direct thất bại — hãy mở cửa sổ Waydroid hoặc dùng uinput dự phòng.")
+        else:
+            self._show_alert(
+                f"Lỗi tạo màn hình cảm ứng ảo (/dev/uinput): {first_line} • Chạy './install.sh' để cấp quyền.",
+                level="error",
+            )
+            self.status.showMessage("Không thể khởi tạo /dev/uinput.")
+
+    def _on_backend_disconnect(self, message: str) -> None:
+        if not self._running:
+            return
+        self._stop_mapper()
+        self._show_alert(
+            f"⚠ {message}",
+            level="warn",
+            action_text="Kết nối lại",
+            action_cb=self._start_mapper,
+        )
+
     def _stop_mapper(self) -> None:
         self._running = False
+        self._connecting = False
         if self._reader is not None:
             self._reader.stop()
             self._reader.join(timeout=1.0)
@@ -1113,10 +1287,7 @@ class MainWindow(QMainWindow):
             self._touch_backend.close()
             self._touch_backend = None
 
-        self.btn_start.setText("▶ BẮT ĐẦU MAP")
-        self.btn_start.setObjectName("primaryStart")
-        self.btn_start.style().unpolish(self.btn_start)
-        self.btn_start.style().polish(self.btn_start)
+        self._set_start_button_state("idle")
         self.canvas.set_snapshot(EngineSnapshot())
         if self._overlay:
             self._overlay.set_snapshot(EngineSnapshot())
@@ -1124,7 +1295,7 @@ class MainWindow(QMainWindow):
 
     def _on_gamepad_error(self, message: str) -> None:
         self._stop_mapper()
-        QMessageBox.warning(self, "Lỗi tay cầm", message)
+        self._show_alert(f"Lỗi tay cầm: {message}", level="error")
 
     def _toggle_overlay(self) -> None:
         if self._overlay is not None and self._overlay.isVisible():
@@ -1149,7 +1320,7 @@ class MainWindow(QMainWindow):
                 self._demo_engine.release_all()
             self._demo_engine = None
             self._demo_touch = None
-            self.btn_demo.setText("▶ Demo Ngắm Chiêu")
+            self.btn_demo.setText("▶ Demo")
             self.canvas.set_snapshot(EngineSnapshot())
             self.status.showMessage("Đã tắt chế độ Demo.")
             return
@@ -1235,6 +1406,7 @@ class MainWindow(QMainWindow):
                     sb.setValue(sb.maximum())
 
     def closeEvent(self, event) -> None:
+        self._closing = True
         self._stop_mapper()
         if self._overlay:
             self._overlay.close()

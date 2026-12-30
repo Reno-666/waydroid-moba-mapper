@@ -189,16 +189,14 @@ class UInputTouchDevice(BaseTouchBackend):
         self._last_slot_xy: dict[int, tuple[int, int]] = {}
         self._current_slot: int = -1
 
-        # Declare ABS_X/Y in capabilities so both older and newer libinput versions set is_mt=1,
-        # while emitting pure MT-B ABS_MT_* events during operation.
+        # Pure MT-B touchscreen capabilities (matches Waydroid-SEKAI-Keybinds & systemd input_id).
+        # Avoid declaring unused ABS_X/ABS_Y that would stay stuck at (0, 0).
         cap = {
             e.EV_ABS: [
-                (e.ABS_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
-                (e.ABS_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
                 (e.ABS_MT_SLOT, AbsInfo(0, 0, MAX_SLOTS - 1, 0, 0, 0)),
                 (e.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
-                (e.ABS_MT_POSITION_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
-                (e.ABS_MT_POSITION_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
+                (e.ABS_MT_POSITION_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 10)),
+                (e.ABS_MT_POSITION_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 10)),
             ],
             e.EV_KEY: [e.BTN_TOUCH],
         }

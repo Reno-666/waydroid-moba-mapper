@@ -186,3 +186,37 @@ def test_keep_last_aim_holds_direction_when_rs_relaxes() -> None:
     engine.handle_event(GamepadEvent(kind="button", button="L1", pressed=False))
     assert len(touch.active_points()) == 0
 
+
+def test_get_snapshot_never_blocks_gui_when_engine_lock_held() -> None:
+    import threading
+    import time
+
+    profile = create_default_lien_quan_profile()
+    touch = MockTouchDevice(profile.viewport)
+    engine = MobaMapperEngine(profile, touch)
+    engine.handle_event(GamepadEvent(kind="button", button="L1", pressed=True))
+    initial = engine.get_snapshot()
+    assert "L1" in initial.pressed_buttons
+
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with engine._lock:
+            acquired.set()
+            release.wait(timeout=1.0)
+
+    th = threading.Thread(target=_hold_lock, daemon=True)
+    th.start()
+    assert acquired.wait(timeout=1.0)
+    try:
+        t0 = time.monotonic()
+        snap = engine.get_snapshot()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.1, f"get_snapshot blocked for {elapsed:.3f}s!"
+        assert "L1" in snap.pressed_buttons
+    finally:
+        release.set()
+        th.join(timeout=1.0)
+
+

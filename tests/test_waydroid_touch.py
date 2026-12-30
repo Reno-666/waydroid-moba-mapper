@@ -100,3 +100,87 @@ def test_waydroid_direct_square_viewport_maps_directly_without_desktop_offset() 
     assert (EV_ABS, ABS_MT_POSITION_X, 500) in events
     assert (EV_ABS, ABS_MT_POSITION_Y, 250) in events
     dev.close()
+
+
+def test_helper_fails_fast_with_enxio_when_fifo_has_no_reader(tmp_path) -> None:
+    import os
+    import time
+    import pytest
+
+    fifo = tmp_path / "wl_touch_events"
+    os.mkfifo(fifo)
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="ENXIO"):
+        WaydroidDirectTouchDevice(fifo_path=str(fifo), display_width=1920, display_height=1080)
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_helper_streams_real_multitouch_over_posix_fifo(tmp_path) -> None:
+    import os
+    import select
+    import time
+
+    fifo = tmp_path / "wl_touch_events"
+    os.mkfifo(fifo)
+    # Simulate Android EventHub holding the read end open non-blocking
+    reader_fd = os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        dev = WaydroidDirectTouchDevice(fifo_path=str(fifo), display_width=1920, display_height=1080)
+        try:
+            dev.touch_down(0, 0.2, 0.8, tag="LS")
+            dev.touch_down(1, 0.8, 0.7, tag="L1")
+            dev.touch_move(1, 0.9, 0.6)
+            dev.touch_up(1)
+            dev.touch_up(0)
+
+            received = bytearray()
+            expected_bytes = (6 + 6 + 6 + 3 + 3) * INPUT_EVENT_STRUCT.size
+            deadline = time.monotonic() + 2.0
+            while len(received) < expected_bytes and time.monotonic() < deadline:
+                r, _, _ = select.select([reader_fd], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(reader_fd, 4096)
+                        if chunk:
+                            received.extend(chunk)
+                    except BlockingIOError:
+                        pass
+
+            assert len(received) == expected_bytes
+            evs = _unpack_events(bytes(received))
+            # Verify wayland-hwc.cpp exact tracking_id == slot for both fingers
+            assert (EV_ABS, ABS_MT_SLOT, 0) in evs
+            assert (EV_ABS, ABS_MT_TRACKING_ID, 0) in evs
+            assert (EV_ABS, ABS_MT_SLOT, 1) in evs
+            assert (EV_ABS, ABS_MT_TRACKING_ID, 1) in evs
+            assert evs.count((EV_ABS, ABS_MT_TRACKING_ID, -1)) == 2
+        finally:
+            dev.close()
+    finally:
+        os.close(reader_fd)
+
+
+def test_nonblocking_write_never_freezes_when_fifo_stalls(tmp_path) -> None:
+    import os
+    import time
+
+    fifo = tmp_path / "wl_touch_events"
+    os.mkfifo(fifo)
+    # Open read end, then intentionally NEVER read from it so FIFO + pipe buffers fill completely
+    reader_fd = os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        dev = WaydroidDirectTouchDevice(fifo_path=str(fifo), display_width=1920, display_height=1080)
+        try:
+            dev.touch_down(0, 0.2, 0.8, tag="LS")
+            t0 = time.monotonic()
+            # Blast 1,500 moves (~219 KB >> 64 KB pipe buffer) -> MUST return fast and never deadlock!
+            for i in range(1500):
+                dev.touch_move(0, 0.2 + (i % 50) * 0.005, 0.8)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.5, f"Non-blocking write stalled for {elapsed:.2f}s!"
+        finally:
+            dev.close()
+    finally:
+        os.close(reader_fd)
+

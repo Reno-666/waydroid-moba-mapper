@@ -1,14 +1,15 @@
 """Direct Waydroid Android InputFlinger Multi-Touch backend (/dev/input/wl_touch_events).
 
-Bypasses host compositor wl_touch quirks, Waydroid issue #1161 / #1097, X11/Weston
-single-touch mouse fallback, multi-monitor scaling offsets, and window focus issues by
-writing atomic 24-byte Linux `struct input_event` packets directly to Waydroid's
-`/dev/input/wl_touch_events` FIFO — using the exact same protocol as Waydroid's own
-hwcomposer (`wayland-hwc.cpp`).
+Spawns the minimal stdlib root helper (`waypad/waydroid_helper.py`) which opens
+`/proc/<container_pid>/root/dev/input/wl_touch_events` directly with
+`O_WRONLY | O_NONBLOCK`, then streams atomic 24-byte Linux `struct input_event`
+frames matching Waydroid's `wayland-hwc.cpp` byte-for-byte — never blocking the
+gamepad reader, engine ticker, or PyQt6 UI thread.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -17,7 +18,8 @@ import struct
 import subprocess
 import sys
 import time
-from typing import BinaryIO
+from pathlib import Path
+from typing import BinaryIO, Callable
 
 from waypad.config import ViewportConfig
 from waypad.uinput_touch import BaseTouchBackend, TouchPoint
@@ -34,43 +36,10 @@ ABS_MT_POSITION_Y = 0x36
 ABS_MT_TRACKING_ID = 0x39
 ABS_MT_PRESSURE = 0x3A
 
-# 64-bit Linux `struct input_event`: struct timeval (tv_sec: int64, tv_usec: int64) + u16 type + u16 code + s32 value = 24 bytes
-INPUT_EVENT_STRUCT = struct.Struct("<qqHHi")
-
-# Pure POSIX / Android mksh bridge script (zero reliance on awk/sed which may be absent on toybox).
-_BRIDGE_SHELL_SCRIPT = r"""
-W=$(getprop waydroid.display_width 2>/dev/null | tr -d '\r\n' || true)
-H=$(getprop waydroid.display_height 2>/dev/null | tr -d '\r\n' || true)
-if [ -z "$W" ] || [ "$W" = "0" ] || [ -z "$H" ] || [ "$H" = "0" ]; then
-    SZ=$(wm size 2>/dev/null | tail -n 1 || true)
-    SZ=${SZ##*: }
-    case "$SZ" in
-        *x*)
-            W=${SZ%%x*}
-            H=${SZ#*x}
-            H=${H%%[^0-9]*}
-            if [ -n "$W" ] && [ -n "$H" ]; then
-                setprop waydroid.display_width "$W" 2>/dev/null || true
-                setprop waydroid.display_height "$H" 2>/dev/null || true
-            fi
-            ;;
-    esac
-fi
-if [ -z "$W" ] || [ "$W" = "0" ]; then W=1920; fi
-if [ -z "$H" ] || [ "$H" = "0" ]; then H=1080; fi
-
-FIFO=/dev/input/wl_touch_events
-if [ ! -p "$FIFO" ]; then
-    rm -f "$FIFO" 2>/dev/null || true
-    mkfifo "$FIFO" || exit 1
-    chmod 0666 "$FIFO" || true
-    chown 1000:1000 "$FIFO" 2>/dev/null || true
-    sleep 0.35
-fi
-
-echo "WAYPAD_READY $W $H"
-exec cat > "$FIFO"
-"""
+# Native Linux `struct input_event` (24 bytes on x86_64/aarch64: timeval(16) + u16 + u16 + s32)
+INPUT_EVENT_STRUCT = struct.Struct("@llHHi")
+FRAME_HEADER_STRUCT = struct.Struct("<H")
+HELPER_SCRIPT = Path(__file__).resolve().with_name("waydroid_helper.py")
 
 
 def pack_input_events(events: list[tuple[int, int, int]], timestamp_s: float | None = None) -> bytes:
@@ -81,12 +50,15 @@ def pack_input_events(events: list[tuple[int, int, int]], timestamp_s: float | N
     return b"".join(INPUT_EVENT_STRUCT.pack(sec, usec, etype, code, val) for etype, code, val in events)
 
 
-def build_waydroid_down_packet(slot: int, tracking_id: int, px: int, py: int, timestamp_s: float | None = None) -> bytes:
-    """Build the 6-event (144-byte) MT-B touch-down packet expected by Waydroid EventHub."""
+def build_waydroid_down_packet(
+    slot: int, tracking_id: int | None, px: int, py: int, timestamp_s: float | None = None
+) -> bytes:
+    """Build the 6-event (144-byte) MT-B touch-down packet matching Waydroid wayland-hwc.cpp."""
+    tid = slot if tracking_id is None else tracking_id
     return pack_input_events(
         [
             (EV_ABS, ABS_MT_SLOT, slot),
-            (EV_ABS, ABS_MT_TRACKING_ID, tracking_id),
+            (EV_ABS, ABS_MT_TRACKING_ID, tid),
             (EV_ABS, ABS_MT_POSITION_X, px),
             (EV_ABS, ABS_MT_POSITION_Y, py),
             (EV_ABS, ABS_MT_PRESSURE, 50),
@@ -96,12 +68,15 @@ def build_waydroid_down_packet(slot: int, tracking_id: int, px: int, py: int, ti
     )
 
 
-def build_waydroid_move_packet(slot: int, tracking_id: int, px: int, py: int, timestamp_s: float | None = None) -> bytes:
+def build_waydroid_move_packet(
+    slot: int, tracking_id: int | None, px: int, py: int, timestamp_s: float | None = None
+) -> bytes:
     """Build the 6-event (144-byte) MT-B touch-motion packet matching Waydroid wayland-hwc.cpp."""
+    tid = slot if tracking_id is None else tracking_id
     return pack_input_events(
         [
             (EV_ABS, ABS_MT_SLOT, slot),
-            (EV_ABS, ABS_MT_TRACKING_ID, tracking_id),
+            (EV_ABS, ABS_MT_TRACKING_ID, tid),
             (EV_ABS, ABS_MT_POSITION_X, px),
             (EV_ABS, ABS_MT_POSITION_Y, py),
             (EV_ABS, ABS_MT_PRESSURE, 50),
@@ -129,7 +104,7 @@ def is_waydroid_available() -> bool:
 
 
 class WaydroidDirectTouchDevice(BaseTouchBackend):
-    """Injects native 10-finger MT-B touches directly into Waydroid's `/dev/input/wl_touch_events`."""
+    """Non-blocking direct 10-finger MT-B writer for Waydroid's `/dev/input/wl_touch_events`."""
 
     def __init__(
         self,
@@ -137,6 +112,8 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
         sink: BinaryIO | None = None,
         display_width: int | None = None,
         display_height: int | None = None,
+        fifo_path: str | None = None,
+        on_disconnect: Callable[[str], None] | None = None,
     ) -> None:
         vp = viewport or ViewportConfig()
         w = display_width or vp.width or 1920
@@ -144,11 +121,16 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
         super().__init__(vp, abs_max_x=max(1, w), abs_max_y=max(1, h))
         self._proc: subprocess.Popen[bytes] | None = None
         self._sink: BinaryIO | None = sink
+        self._sink_fd: int | None = None
+        self._on_disconnect = on_disconnect
+        self._disconnect_notified = False
         self.display_width: int = w
         self.display_height: int = h
+        self.container_pid: int | None = None
+        self.dropped_frames: int = 0
 
         if self._sink is None:
-            self._start_bridge()
+            self._start_helper(fifo_path=fifo_path)
 
     def _norm_to_coords(self, nx: float, ny: float) -> tuple[int, int]:
         nx_c = max(0.0, min(1.0, nx))
@@ -158,15 +140,21 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
             int(round(ny_c * max(1, self.display_height))),
         )
 
-    def _build_launch_candidates(self) -> list[list[str]]:
-        waydroid_bin = shutil.which("waydroid")
-        if not waydroid_bin:
-            raise RuntimeError(
-                "Không tìm thấy lệnh 'waydroid'. Hãy kiểm tra Waydroid đã được cài đặt hoặc chuyển sang backend 'uinput'."
-            )
-        shell_cmd = [waydroid_bin, "shell", "--", "/system/bin/sh", "-c", _BRIDGE_SHELL_SCRIPT]
+    def _build_launch_candidates(self, fifo_path: str | None = None) -> list[list[str]]:
+        helper_cmd = [
+            sys.executable,
+            str(HELPER_SCRIPT),
+            "--fallback-width",
+            str(self.display_width),
+            "--fallback-height",
+            str(self.display_height),
+        ]
+        if fifo_path:
+            # Test / explicit host FIFO path runs directly without privilege elevation
+            return [helper_cmd + ["--fifo", fifo_path]]
+
         if os.geteuid() == 0:
-            return [shell_cmd]
+            return [helper_cmd]
 
         has_sudo = shutil.which("sudo") is not None
         has_pkexec = shutil.which("pkexec") is not None
@@ -181,17 +169,17 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
                 stderr=subprocess.DEVNULL,
             )
             if check.returncode == 0:
-                return [["sudo", "-n"] + shell_cmd]
+                return [["sudo", "-n"] + helper_cmd]
 
         candidates: list[list[str]] = []
         if has_gui and has_pkexec:
-            candidates.append(["pkexec"] + shell_cmd)
+            candidates.append(["pkexec"] + helper_cmd)
             if has_sudo and has_tty:
-                candidates.append(["sudo"] + shell_cmd)
+                candidates.append(["sudo"] + helper_cmd)
         elif has_sudo:
-            candidates.append(["sudo"] + shell_cmd)
+            candidates.append(["sudo"] + helper_cmd)
         else:
-            candidates.append(shell_cmd)
+            candidates.append(helper_cmd)
         return candidates
 
     def _try_launch(self, cmd: list[str]) -> tuple[str, str]:
@@ -208,7 +196,6 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
 
         assert self._proc.stdout is not None and self._proc.stdin is not None
         ready_line = ""
-        # Skip any harmless pre-startup output lines until WAYPAD_READY or EOF
         for _ in range(32):
             line_bytes = self._proc.stdout.readline()
             if not line_bytes:
@@ -228,11 +215,11 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
             except Exception:
                 pass
         self.close()
-        return "", err or "Bridge exited before WAYPAD_READY"
+        return "", err or "Helper kết thúc trước khi mở được /dev/input/wl_touch_events"
 
-    def _start_bridge(self) -> None:
-        candidates = self._build_launch_candidates()
-        log.info("Starting Waydroid direct touch bridge...")
+    def _start_helper(self, fifo_path: str | None = None) -> None:
+        candidates = self._build_launch_candidates(fifo_path=fifo_path)
+        log.info("Starting Waydroid direct non-blocking FIFO helper...")
         ready_line = ""
         last_err = ""
 
@@ -240,7 +227,6 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
             ready_line, last_err = self._try_launch(cmd)
             if ready_line:
                 break
-            # Only fall back from pkexec -> sudo when polkit agent is unavailable (not user cancel)
             if (
                 cmd[0] == "pkexec"
                 and idx + 1 < len(candidates)
@@ -255,12 +241,11 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
 
         if not ready_line:
             raise RuntimeError(
-                "Không thể kết nối Waydroid Direct (/dev/input/wl_touch_events). "
-                "Đảm bảo Waydroid đang chạy (waydroid show-full-ui).\n"
+                "Không thể kết nối Waydroid Direct (/dev/input/wl_touch_events).\n"
                 f"Chi tiết: {last_err}"
             )
 
-        m = re.match(r"WAYPAD_READY\s+(\d+)\s+(\d+)", ready_line)
+        m = re.match(r"WAYPAD_READY\s+(\d+)\s+(\d+)(?:\s+(\d+))?", ready_line)
         if m:
             w, h = int(m.group(1)), int(m.group(2))
             if w > 0 and h > 0:
@@ -268,26 +253,63 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
                 self.display_height = h
                 self._abs_max_x = w
                 self._abs_max_y = h
-                log.info("Waydroid Direct connected — Android display %dx%d", w, h)
+            if m.group(3):
+                self.container_pid = int(m.group(3))
+            log.info(
+                "Waydroid Direct connected — Android display %dx%d (pid=%s)",
+                self.display_width,
+                self.display_height,
+                self.container_pid,
+            )
 
         assert self._proc is not None and self._proc.stdin is not None
-        self._sink = self._proc.stdin
+        self._sink_fd = self._proc.stdin.fileno()
+        # CRITICAL: strictly non-blocking pipe write so a stalled helper can NEVER freeze the app!
+        os.set_blocking(self._sink_fd, False)
+
+    def _notify_disconnect(self, reason: str) -> None:
+        if self._disconnect_notified:
+            return
+        self._disconnect_notified = True
+        if self._on_disconnect is not None:
+            self._on_disconnect(reason)
 
     def _write_packet(self, payload: bytes) -> None:
-        if self._sink is None:
+        # 1. Helper subprocess path: non-blocking atomic length-prefixed write (<< PIPE_BUF 4096 B)
+        if self._sink_fd is not None:
+            framed = FRAME_HEADER_STRUCT.pack(len(payload)) + payload
+            try:
+                os.write(self._sink_fd, framed)
+            except BlockingIOError:
+                self.dropped_frames += 1
+            except BrokenPipeError:
+                log.error("Waydroid Direct helper pipe closed (BrokenPipe)")
+                self._sink_fd = None
+                self._notify_disconnect("Mất kết nối cầu nối Waydroid Direct (Waydroid có thể đã đóng).")
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    self.dropped_frames += 1
+                else:
+                    log.error("Waydroid Direct write failed: %s", exc)
+                    self._sink_fd = None
+                    self._notify_disconnect(f"Lỗi ghi Waydroid Direct: {exc}")
             return
-        try:
-            self._sink.write(payload)
-            self._sink.flush()
-        except (BrokenPipeError, OSError) as exc:
-            log.error("Waydroid Direct pipe write failed: %s", exc)
-            self._sink = None
+
+        # 2. Direct BinaryIO sink (used in unit tests)
+        if self._sink is not None:
+            try:
+                self._sink.write(payload)
+                self._sink.flush()
+            except (BrokenPipeError, OSError) as exc:
+                log.error("Waydroid Direct sink write failed: %s", exc)
+                self._sink = None
 
     def _emit_down(self, pt: TouchPoint, first_finger: bool, is_primary: bool) -> None:
-        self._write_packet(build_waydroid_down_packet(pt.slot, pt.tracking_id, pt.ux, pt.uy))
+        # Match wayland-hwc.cpp identically: ABS_MT_TRACKING_ID = slot
+        self._write_packet(build_waydroid_down_packet(pt.slot, pt.slot, pt.ux, pt.uy))
 
     def _emit_move(self, pt: TouchPoint, is_primary: bool) -> None:
-        self._write_packet(build_waydroid_move_packet(pt.slot, pt.tracking_id, pt.ux, pt.uy))
+        self._write_packet(build_waydroid_move_packet(pt.slot, pt.slot, pt.ux, pt.uy))
 
     def _emit_up(self, slot: int, last_finger: bool) -> None:
         self._write_packet(build_waydroid_up_packet(slot))
@@ -296,13 +318,13 @@ class WaydroidDirectTouchDevice(BaseTouchBackend):
         try:
             super().close()
         finally:
-            if self._sink is not None and self._proc is not None:
-                try:
-                    self._sink.close()
-                except OSError:
-                    pass
-                self._sink = None
+            self._sink_fd = None
             if self._proc is not None:
+                if self._proc.stdin is not None:
+                    try:
+                        self._proc.stdin.close()
+                    except OSError:
+                        pass
                 try:
                     self._proc.terminate()
                     self._proc.wait(timeout=1.5)

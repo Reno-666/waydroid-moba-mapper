@@ -119,6 +119,7 @@ class MobaMapperEngine:
         self._clock = clock or time.monotonic
         self._on_log = on_log
         self._logs: deque[str] = deque(maxlen=60)
+        self._last_snapshot = EngineSnapshot()
 
         self.touch.set_viewport(profile.viewport)
 
@@ -535,11 +536,15 @@ class MobaMapperEngine:
     # Telemetry for GUI / Overlay
     # ------------------------------------------------------------------
     def get_snapshot(self) -> EngineSnapshot:
-        with self._lock:
+        # ponytail: bounded lock wait keeps Qt UI thread responsive (16ms budget) even if a backend stalls;
+        # upgrade path if high-rate telemetry is ever needed: lock-free double-buffered snapshot.
+        if not self._lock.acquire(timeout=0.01):
+            return self._last_snapshot
+        try:
             top = self._top_active_skill()
             aim_origin = (top.mapping.x, top.mapping.y) if top is not None else None
             aim_target = (top.current_x, top.current_y) if top is not None else None
-            return EngineSnapshot(
+            snap = EngineSnapshot(
                 lx=self.lx,
                 ly=self.ly,
                 rx=self.rx,
@@ -553,3 +558,7 @@ class MobaMapperEngine:
                 touches=list(self.touch.active_points().values()),
                 recent_logs=list(self._logs),
             )
+            self._last_snapshot = snap
+            return snap
+        finally:
+            self._lock.release()

@@ -3,8 +3,8 @@
 Ứng dụng map tay cầm sang cảm ứng đa điểm (tương tự **ShootingPlus V3**) thiết kế riêng cho game **MOBA trên Waydroid** (Liên Quân Mobile / Arena of Valor, LMHT: Tốc Chiến / Wild Rift, Mobile Legends: Bang Bang).
 
 Hỗ trợ **2 cơ chế cảm ứng đa điểm 10 ngón**:
-1. **Waydroid Direct (`/dev/input/wl_touch_events` — khuyên dùng, mặc định):** Bơm trực tiếp gói tin Linux `struct input_event` (MT Protocol B) vào Android InputFlinger của Waydroid giống hệt `wayland-hwc.cpp` — **vượt qua hoàn toàn** lỗi mất đa điểm khi vừa chạy vừa bấm chiêu (`waydroid#1161`), lỗi X11/Weston biến cảm ứng thành chuột đơn điểm, và không bị lệch tọa độ khi dùng đa màn hình.
-2. **Linux `uinput` MT-B (dự phòng):** Tạo màn hình cảm ứng ảo ở tầng nhân Linux (`INPUT_PROP_DIRECT`, MT Protocol B sạch không có `ABS_MT_TOUCH_MAJOR` quá ngưỡng hay nhiễu đơn điểm `ABS_X/Y`).
+1. **Waydroid Direct (`/proc/<pid>/root/dev/input/wl_touch_events` — khuyên dùng, mặc định):** Mở trực tiếp FIFO cảm ứng của Android InputFlinger bằng chế độ **`O_WRONLY | O_NONBLOCK`** (qua helper siêu nhẹ [`waydroid_helper.py`](waypad/waydroid_helper.py)), bơm gói tin 24-byte `struct input_event` khớp 100% `wayland-hwc.cpp` — **không bao giờ treo app**, vượt qua hoàn toàn lỗi mất đa điểm khi vừa chạy vừa bấm chiêu (`waydroid#1161` / `wl_pointer`), không bị lệch tọa độ khi dùng đa màn hình.
+2. **Linux `uinput` MT-B (dự phòng):** Tạo màn hình cảm ứng ảo thuần MT Protocol B ở tầng nhân Linux (`INPUT_PROP_DIRECT`, không `ABS_MT_TOUCH_MAJOR` quá ngưỡng hay `ABS_X/Y` rác).
 
 ![WayPad MOBA Studio Preview](assets/studio_preview.png)
 
@@ -24,9 +24,10 @@ Hỗ trợ **2 cơ chế cảm ứng đa điểm 10 ngón**:
   - Cấp phát slot xoay vòng (round-robin Slot 1–9) cho chiêu & đòn đánh nên **vừa di chuyển bằng `LS` vừa giữ chiêu xoay `RS` vừa bấm Tốc Biến / Đánh thường cùng lúc** không bao giờ ngắt di chuyển hay đụng ngón.
 - **Khóa độc quyền tay cầm (`EVIOCGRAB` — mặc định BẬT):**
   - Ngăn Steam, Desktop hoặc chính Waydroid đọc trùng tín hiệu tay cầm và gửi nhầm sự kiện chuột/phím làm hủy cảm ứng đang giữ.
-- **Giao diện kéo thả giống ShootingPlus V3 (PyQt6):**
+- **Giao diện kéo thả giống ShootingPlus V3 (PyQt6 — bất đồng bộ, không treo UI):**
   - Kéo thả từng nút trực tiếp trên canvas, cuộn chuột để chỉnh bán kính vòng xoay chiêu.
-  - Nạp ảnh chụp màn hình game làm nền để căn tọa độ chuẩn từng pixel.
+  - Nút **⬇ Cập nhật** ngay trên thanh công cụ để tự động kéo bản vá mới nhất từ GitHub và khởi động lại app bằng 1 click.
+  - Kết nối Waydroid chạy ở luồng nền, thanh cảnh báo trực tiếp kèm nút khôi phục 1 click nếu Waydroid chưa mở.
   - **Overlay trong suốt** đè thẳng lên cửa sổ Waydroid (có cả **Chế độ Chỉnh nút** và **Chế độ Chơi xuyên chuột**).
   - Tab **📡 Test** có radar 2 cần analog, thanh lực cò L2/R2 và **Nhật ký sự kiện (Live Debug)** để chẩn đoán từng nút bấm theo thời gian thực.
 - **Hỗ trợ rộng rãi các loại tay cầm:** Xbox (USB & Bluetooth `hid-microsoft`/`xpadneo`), PlayStation (DualShock 4 / DualSense), Nintendo Switch Pro, 8BitDo, Flydigi, GameSir và tay cầm D-Input — tự khóa **1 nguồn duy nhất cho mỗi cò L2/R2** để tránh xung đột `BTN_TL2` và `ABS_Z/ABS_BRAKE`.
@@ -62,11 +63,13 @@ chmod +x install.sh
 ```
 Sau khi chạy `./install.sh`, hãy **đăng xuất và đăng nhập lại** (hoặc chạy `newgrp input`) để quyền `/dev/uinput` và nhóm `input` có hiệu lực.
 
-### Cập nhật lên bản mới nhất
-```bash
-cd waydroid-moba-mapper
-git pull
-```
+### Cập nhật lên bản mới nhất từ GitHub
+- **Trong giao diện Studio:** bấm thẳng nút **⬇ Cập nhật** ở góc trên rồi bấm **↻ Khởi động lại**.
+- **Hoặc qua terminal:**
+  ```bash
+  cd waydroid-moba-mapper && git pull
+  # hoặc: ./run.sh --update
+  ```
 
 ### Cài thủ công với Python venv
 ```bash
@@ -91,12 +94,13 @@ sudo modprobe uinput
 4. Trong tab **🕹 Analog**, giữ mặc định:
    - **Backend:** `Waydroid Direct (Đa điểm chuẩn 100%)`
    - **Khóa độc quyền tay cầm (`EVIOCGRAB`):** BẬT
-5. Bấm **▶ BẮT ĐẦU MAP** (hệ thống sẽ hỏi mật khẩu `pkexec`/`sudo` 1 lần để mở cầu nối `waydroid shell` tới `/dev/input/wl_touch_events`).
+5. Bấm **▶ BẮT ĐẦU MAP** (hệ thống sẽ hỏi mật khẩu `pkexec`/`sudo` 1 lần để mở trực tiếp `/dev/input/wl_touch_events` ở chế độ non-blocking).
 
 ### 2. Chạy chế độ dòng lệnh (CLI — siêu nhẹ, kèm debug)
 ```bash
 ./run.sh --list-devices
 ./run.sh --list-profiles
+./run.sh --update
 
 # Mặc định dùng Waydroid Direct + EVIOCGRAB:
 ./run.sh --cli -p lien_quan_mobile

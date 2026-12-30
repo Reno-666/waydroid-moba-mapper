@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 from waypad import __app_name__, __version__
 from waypad.config import (
@@ -21,6 +23,38 @@ from waypad.gamepad import GamepadReaderThread, list_gamepads
 from waypad.simulator import run_simulation
 from waypad.uinput_touch import BaseTouchBackend, UInputTouchDevice
 from waypad.waydroid_touch import WaydroidDirectTouchDevice, is_waydroid_available
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def update_from_github(repo_dir: Path | None = None) -> tuple[bool, str]:
+    """Pull latest updates from GitHub via fast-forward git pull (shared by CLI & GUI)."""
+    root = repo_dir or REPO_ROOT
+    if not (root / ".git").exists():
+        return False, f"Thư mục {root} không phải git repo. Hãy clone lại từ GitHub để tự động cập nhật."
+    try:
+        res = subprocess.run(
+            ["git", "pull", "--ff-only"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+        )
+    except FileNotFoundError:
+        return False, "Chưa cài lệnh 'git' trên hệ thống."
+    except subprocess.TimeoutExpired:
+        return False, "Quá thời gian kết nối tới GitHub (timeout 25s)."
+    except OSError as exc:
+        return False, f"Không thể chạy git pull: {exc}"
+
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    if res.returncode != 0:
+        return False, f"Cập nhật thất bại: {err or out or 'git pull trả về lỗi'}"
+    if "Already up to date" in out or "Already up-to-date" in out:
+        return True, f"Bạn đang dùng bản mới nhất (v{__version__})."
+    first_line = out.splitlines()[-1] if out else "Đã tải bản mới nhất"
+    return True, f"Đã cập nhật từ GitHub ({first_line}). Hãy khởi động lại app để áp dụng!"
 
 
 def _load_profile(profile_arg: str | None) -> Profile:
@@ -39,14 +73,18 @@ def _load_profile(profile_arg: str | None) -> Profile:
     return create_default_lien_quan_profile()
 
 
-def _create_touch_backend(profile: Profile, backend_choice: str) -> tuple[BaseTouchBackend, str]:
+def _create_touch_backend(
+    profile: Profile,
+    backend_choice: str,
+    on_disconnect: Callable[[str], None] | None = None,
+) -> tuple[BaseTouchBackend, str]:
     mode = backend_choice
     if mode == "auto":
         mode = profile.gamepad.touch_backend if is_waydroid_available() else "uinput"
 
     if mode == "waydroid":
         try:
-            dev = WaydroidDirectTouchDevice(profile.viewport)
+            dev = WaydroidDirectTouchDevice(profile.viewport, on_disconnect=on_disconnect)
             return dev, f"Waydroid Direct ({dev.display_width}x{dev.display_height} -> /dev/input/wl_touch_events)"
         except Exception as exc:
             if backend_choice == "waydroid":
@@ -108,15 +146,6 @@ def _cmd_cli(args: argparse.Namespace) -> int:
         device_path = gps[0].path
         print(f"Tự động chọn tay cầm: {gps[0].name} ({device_path})")
 
-    touch, backend_desc = _create_touch_backend(profile, args.backend)
-
-    def _on_log(msg: str) -> None:
-        if args.debug_events:
-            print(f"[EVENT] {msg}", flush=True)
-
-    engine = MobaMapperEngine(profile, touch, on_log=_on_log)
-    engine.start_ticker()
-
     stop_flag = [False]
 
     def _on_signal(signum, frame) -> None:
@@ -126,8 +155,17 @@ def _cmd_cli(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
 
     def _on_err(msg: str) -> None:
-        print(f"[LỖI] {msg}", file=sys.stderr)
+        print(f"[LỖI] {msg}", file=sys.stderr, flush=True)
         stop_flag[0] = True
+
+    touch, backend_desc = _create_touch_backend(profile, args.backend, on_disconnect=_on_err)
+
+    def _on_log(msg: str) -> None:
+        if args.debug_events:
+            print(f"[EVENT] {msg}", flush=True)
+
+    engine = MobaMapperEngine(profile, touch, on_log=_on_log)
+    engine.start_ticker()
 
     reader = GamepadReaderThread(
         device_path=device_path,
@@ -196,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="WayPad MOBA — App map tay cầm chơi game MOBA trên Waydroid (kiểu ShootingPlus V3).",
     )
     parser.add_argument("--version", action="version", version=f"{__app_name__} {__version__}")
+    parser.add_argument("--update", action="store_true", help="Tự động kéo bản cập nhật mới nhất từ GitHub (git pull)")
     parser.add_argument("--cli", action="store_true", help="Chạy ở chế độ dòng lệnh (không mở GUI)")
     parser.add_argument(
         "--backend",
@@ -229,6 +268,10 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s [%(name)s] %(message)s",
     )
 
+    if args.update:
+        ok, msg = update_from_github()
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     if args.list_devices:
         return _cmd_list_devices()
     if args.list_profiles:
