@@ -160,3 +160,29 @@ def test_end_to_end_simulator() -> None:
     assert stats["max_concurrent_simulated"] == 4
     assert stats["remaining_active"] == 0
     assert stats["final_btn_touch"] == 0
+
+
+def test_keep_last_aim_holds_direction_when_rs_relaxes() -> None:
+    profile = create_default_lien_quan_profile()
+    l1 = profile.get_mapping("L1")
+    assert l1 is not None
+    l1.keep_last_aim = True
+
+    touch = MockTouchDevice(profile.viewport)
+    t = [0.0]
+    engine = MobaMapperEngine(profile, touch, clock=lambda: t[0])
+
+    engine.handle_event(GamepadEvent(kind="button", button="L1", pressed=True))
+    t[0] += 0.020
+    engine.tick(t[0])
+    engine.handle_event(GamepadEvent(kind="right_stick", x=1.0, y=0.0))
+    aimed_x = next(iter(touch.active_points().values())).nx
+    assert aimed_x > l1.x + 0.05
+
+    # Relax RS back to deadzone while L1 is still held -> aim must NOT snap back to center!
+    engine.handle_event(GamepadEvent(kind="right_stick", x=0.0, y=0.0))
+    still_x = next(iter(touch.active_points().values())).nx
+    assert abs(still_x - aimed_x) < 1e-6
+    engine.handle_event(GamepadEvent(kind="button", button="L1", pressed=False))
+    assert len(touch.active_points()) == 0
+

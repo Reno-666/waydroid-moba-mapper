@@ -6,6 +6,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -31,7 +32,6 @@ def apply_radial_deadzone(
     if mag <= dz or mag == 0.0:
         return 0.0, 0.0, 0.0
 
-    # Clamp to unit circle, rescale [dz..1.0] -> [0.0..1.0]
     clamped = min(1.0, mag)
     scaled = (clamped - dz) / (1.0 - dz)
     if curve != 1.0 and curve > 0.0:
@@ -51,6 +51,7 @@ class _ActiveSkill:
     current_x: float
     current_y: float
     aim_engaged: bool = False
+    has_aimed: bool = False
     canceled: bool = False
 
 
@@ -99,33 +100,25 @@ class EngineSnapshot:
     aim_origin: tuple[float, float] | None = None
     aim_target: tuple[float, float] | None = None
     touches: list[TouchPoint] = field(default_factory=list)
+    recent_logs: list[str] = field(default_factory=list)
 
 
 class MobaMapperEngine:
-    """Stateful multi-touch MOBA mapper driven by normalized GamepadEvents.
-
-    Design highlights:
-    - Dedicated MT slot 0 for Left Stick movement joystick.
-    - Dynamic MT slot allocation (1..9) for skills, taps, turbo taps, and camera pan so
-      pro combos (e.g. holding Ult on R2 + tapping Flash on L2 while still moving on LS)
-      never collide or drop fingers.
-    - Smart delayed initial aim drag (`aim_start_delay_ms`): when a skill button is pressed
-      while Right Stick is already tilted, touches DOWN at the skill center first, then drags
-      smoothly to the aimed direction after ~12ms so MOBA games never drop directional aim.
-    - Smooth multi-step cancel slide (`cancel` action, e.g. B or R3): drags the held skill
-      finger cleanly into the game's Cancel Zone and releases it without casting.
-    """
+    """Stateful multi-touch MOBA mapper driven by normalized GamepadEvents."""
 
     def __init__(
         self,
         profile: Profile,
         touch: BaseTouchBackend,
         clock: Callable[[], float] | None = None,
+        on_log: Callable[[str], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.profile = profile
         self.touch = touch
         self._clock = clock or time.monotonic
+        self._on_log = on_log
+        self._logs: deque[str] = deque(maxlen=60)
 
         self.touch.set_viewport(profile.viewport)
 
@@ -151,6 +144,12 @@ class MobaMapperEngine:
         # Background tick thread for smooth delayed aim, cancel slides, and turbo taps
         self._tick_stop = threading.Event()
         self._tick_thread: threading.Thread | None = None
+
+    def add_log(self, message: str) -> None:
+        with self._lock:
+            self._logs.append(message)
+        if self._on_log is not None:
+            self._on_log(message)
 
     def set_profile(self, profile: Profile) -> None:
         """Hot-swap the active profile safely, releasing any currently held virtual touches."""
@@ -236,7 +235,7 @@ class MobaMapperEngine:
                     if t - skill.pressed_at >= delay_s:
                         skill.aim_engaged = True
                         if skill is self._top_active_skill():
-                            self._apply_aim_to_skill(skill)
+                            self._apply_aim_to_skill(skill, step_from_center=True)
 
             # 3. Smooth cancel slides toward the cancel zone
             remaining_slides: list[_CancelSlide] = []
@@ -259,6 +258,7 @@ class MobaMapperEngine:
                     remaining_slides.append(slide)
                 else:
                     self.touch.touch_up(slide.slot)
+                    self.add_log(f"CANCEL hoàn tất -> Touch UP slot={slide.slot}")
             self._cancel_slides = remaining_slides
 
             # 4. Turbo tap oscillations
@@ -299,14 +299,16 @@ class MobaMapperEngine:
             if not self._joy_active:
                 self._joy_active = True
                 if cfg.initial_touch_center:
-                    self.touch.touch_down(JOYSTICK_SLOT, cfg.x, cfg.y, tag="LS")
+                    pt = self.touch.touch_down(JOYSTICK_SLOT, cfg.x, cfg.y, tag="LS")
                     self._joy_pending_drag_at = self._clock() + 0.008
+                    self.add_log(f"LS START -> Touch DOWN slot=0 ({pt.ux}, {pt.uy})")
                 else:
                     tx, ty = self.profile.viewport.offset_by_radius(
                         cfg.x, cfg.y, dx, dy, cfg.radius
                     )
-                    self.touch.touch_down(JOYSTICK_SLOT, tx, ty, tag="LS")
+                    pt = self.touch.touch_down(JOYSTICK_SLOT, tx, ty, tag="LS")
                     self._joy_pending_drag_at = None
+                    self.add_log(f"LS START -> Touch DOWN slot=0 ({pt.ux}, {pt.uy})")
             elif self._joy_pending_drag_at is None:
                 self._move_joystick_to_current()
         else:
@@ -314,6 +316,7 @@ class MobaMapperEngine:
                 self._joy_active = False
                 self._joy_pending_drag_at = None
                 self.touch.touch_up(JOYSTICK_SLOT)
+                self.add_log("LS STOP -> Touch UP slot=0")
 
     def _move_joystick_to_current(self) -> None:
         cfg = self.profile.joystick
@@ -337,7 +340,6 @@ class MobaMapperEngine:
                 self._apply_aim_to_skill(top)
             return
 
-        # No skill held -> optional camera pan
         cam = self.profile.camera_pan
         if not cam.enabled:
             self._release_camera_pan()
@@ -364,14 +366,22 @@ class MobaMapperEngine:
             self.touch.touch_up(self._camera_pan_slot)
             self._camera_pan_slot = None
 
-    def _apply_aim_to_skill(self, skill: _ActiveSkill) -> None:
+    def _apply_aim_to_skill(self, skill: _ActiveSkill, step_from_center: bool = False) -> None:
         m = skill.mapping
         ry = -self.ry if m.invert_aim_y else self.ry
         dz = m.aim_deadzone if m.aim_deadzone > 0 else self.profile.gamepad.right_stick_deadzone
         dx, dy, mag = apply_radial_deadzone(self.rx, ry, dz, m.aim_curve)
         if mag > 0.0:
             tx, ty = self.profile.viewport.offset_by_radius(m.x, m.y, dx, dy, m.aim_radius)
+            if step_from_center and not skill.has_aimed:
+                # Emit midpoint first so Android MOBA gesture recognizers cleanly enter drag-aim mode
+                mx = (m.x + tx) * 0.5
+                my = (m.y + ty) * 0.5
+                self.touch.touch_move(skill.slot, mx, my)
+            skill.has_aimed = True
         else:
+            if m.keep_last_aim and skill.has_aimed:
+                return
             tx, ty = m.x, m.y
         skill.current_x = tx
         skill.current_y = ty
@@ -398,7 +408,6 @@ class MobaMapperEngine:
     def _handle_skill_aim_button(self, mapping: ButtonMapping, pressed: bool) -> None:
         btn = mapping.button
         if pressed:
-            # Release camera pan if active so Right Stick immediately switches to skill aim
             self._release_camera_pan()
             self._canceled_buttons.discard(btn)
             if any(s.button == btn for s in self._active_skills):
@@ -410,7 +419,10 @@ class MobaMapperEngine:
                 return
 
             now = self._clock()
-            self.touch.touch_down(slot, mapping.x, mapping.y, tag=btn)
+            pt = self.touch.touch_down(slot, mapping.x, mapping.y, tag=btn)
+            self.add_log(
+                f"SKILL {btn} ({mapping.label}) GIỮ -> Touch DOWN slot={slot} ({pt.ux}, {pt.uy}) | chờ xoay RS"
+            )
             immediate = mapping.aim_start_delay_ms <= 0
             skill = _ActiveSkill(
                 button=btn,
@@ -423,9 +435,8 @@ class MobaMapperEngine:
             )
             self._active_skills.append(skill)
             if immediate:
-                self._apply_aim_to_skill(skill)
+                self._apply_aim_to_skill(skill, step_from_center=True)
         else:
-            # If this skill was already canceled while held, simply clear the flag
             if btn in self._canceled_buttons:
                 self._canceled_buttons.discard(btn)
                 return
@@ -433,10 +444,8 @@ class MobaMapperEngine:
             if idx is None:
                 return
             skill = self._active_skills.pop(idx)
-            # If RS was tilted before delay elapsed, ensure final aim position is applied right before release?
-            # Wait: only if delay was zero or aim already engaged, otherwise quick-tap casts auto-aim!
             self.touch.touch_up(skill.slot)
-            # If another skill is still held underneath, hand RS aim control back to it
+            self.add_log(f"SKILL {btn} THẢ -> Touch UP slot={skill.slot} (Tung chiêu!)")
             remaining = self._top_active_skill()
             if remaining is not None and remaining.aim_engaged:
                 self._apply_aim_to_skill(remaining)
@@ -453,13 +462,13 @@ class MobaMapperEngine:
         hold_dur = max(0.0, cz.hold_before_release_ms / 1000.0)
         steps = max(1, cz.slide_steps)
         now = self._clock()
+        self.add_log(f"CANCEL {skill.button} -> Trượt slot={skill.slot} về vùng hủy ({cz.x:.2f}, {cz.y:.2f})")
 
         if slide_dur <= 0.0 and hold_dur <= 0.0:
             self.touch.touch_move(skill.slot, cz.x, cz.y)
             self.touch.touch_up(skill.slot)
             return
 
-        # Move first micro-step immediately so the game begins highlighting Cancel Zone
         p1 = 1.0 / steps
         x1 = skill.current_x + (cz.x - skill.current_x) * p1
         y1 = skill.current_y + (cz.y - skill.current_y) * p1
@@ -489,12 +498,14 @@ class MobaMapperEngine:
                 slot = self.touch.allocate_slot(RESERVED_SLOTS)
             except RuntimeError:
                 return
-            self.touch.touch_down(slot, mapping.x, mapping.y, tag=btn)
+            pt = self.touch.touch_down(slot, mapping.x, mapping.y, tag=btn)
             self._active_taps[btn] = _ActiveTap(button=btn, mapping=mapping, slot=slot)
+            self.add_log(f"TAP {btn} ({mapping.label}) DOWN -> slot={slot} ({pt.ux}, {pt.uy})")
         else:
             tap = self._active_taps.pop(btn, None)
             if tap is not None:
                 self.touch.touch_up(tap.slot)
+                self.add_log(f"TAP {btn} UP -> slot={tap.slot}")
 
     def _handle_turbo_button(self, mapping: ButtonMapping, pressed: bool) -> None:
         btn = mapping.button
@@ -540,4 +551,5 @@ class MobaMapperEngine:
                 aim_origin=aim_origin,
                 aim_target=aim_target,
                 touches=list(self.touch.active_points().values()),
+                recent_logs=list(self._logs),
             )

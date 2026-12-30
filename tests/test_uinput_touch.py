@@ -43,7 +43,10 @@ def test_slot_allocation_skips_reserved_joystick_slot() -> None:
     assert s2 == 2
     touch.touch_down(s2, 0.6, 0.6)
     touch.touch_up(s1)
-    assert touch.allocate_slot({0}) == 1
+    # Round-robin picks slot 3 next instead of immediately colliding on just-released slot 1
+    s3 = touch.allocate_slot({0})
+    assert s3 == 3
+    assert s3 != 0
     touch.release_all()
     assert touch.btn_touch_state == 0
     assert len(touch.active_points()) == 0

@@ -1,11 +1,10 @@
-"""Linux evdev gamepad discovery, normalization, and cross-controller mapping."""
+"""Linux evdev gamepad discovery, normalization, single-source trigger binding, and grab support."""
 
 from __future__ import annotations
 
 import logging
 import select
 import threading
-import time
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -19,6 +18,7 @@ class AxisRange:
     min_val: int = -32768
     max_val: int = 32767
     flat: int = 0
+    rest_val: int | None = None
 
 
 @dataclass
@@ -55,11 +55,25 @@ def normalize_stick(val: int, axis: AxisRange) -> float:
 
 
 def normalize_trigger(val: int, axis: AxisRange) -> float:
-    """Normalize an analog trigger axis (e.g. 0..255, 0..1023, or -32768..32767) into [0.0, 1.0]."""
-    span = axis.max_val - axis.min_val
+    """Normalize an analog trigger axis into [0.0, 1.0].
+
+    Handles:
+    - Standard unsigned triggers: 0..255, 0..1023
+    - Full signed triggers: -32768..32767 (rest_val near -32768)
+    - Half-range signed triggers: -32768..32767 where rest_val is near 0 (positive half only)
+    """
+    eff_min = axis.min_val
+    if (
+        axis.min_val < 0
+        and axis.max_val > 0
+        and axis.rest_val is not None
+        and abs(axis.rest_val) < (axis.max_val * 0.15)
+    ):
+        eff_min = 0
+    span = axis.max_val - eff_min
     if span <= 0:
         return 0.0
-    norm = (val - axis.min_val) / span
+    norm = (val - eff_min) / span
     return max(0.0, min(1.0, norm))
 
 
@@ -75,7 +89,6 @@ def list_gamepads() -> list[GamepadInfo]:
         dev = None
         try:
             dev = InputDevice(path)
-            # Ignore our own virtual touchscreen if it's running
             if "WayPad-MOBA" in (dev.name or ""):
                 continue
             caps = dev.capabilities()
@@ -83,8 +96,6 @@ def list_gamepads() -> list[GamepadInfo]:
             abs_list = caps.get(e.EV_ABS, [])
             abs_codes = {code for code, _ in abs_list}
 
-            # Standard gamepad heuristic: has face buttons (BTN_SOUTH or BTN_GAMEPAD)
-            # and left stick axes (ABS_X, ABS_Y)
             has_gamepad_btn = bool(
                 keys.intersection(
                     {e.BTN_SOUTH, e.BTN_EAST, e.BTN_NORTH, e.BTN_WEST, e.BTN_TL, e.BTN_TR}
@@ -96,12 +107,19 @@ def list_gamepads() -> list[GamepadInfo]:
 
             axes: dict[int, AxisRange] = {}
             for code, info in abs_list:
-                axes[code] = AxisRange(min_val=info.min, max_val=info.max, flat=info.flat)
+                axes[code] = AxisRange(
+                    min_val=info.min,
+                    max_val=info.max,
+                    flat=info.flat,
+                    rest_val=info.value,
+                )
 
             has_rx_ry = (e.ABS_RX in abs_codes) and (e.ABS_RY in abs_codes)
             has_analog_triggers = (
-                has_rx_ry and ((e.ABS_Z in abs_codes) or (e.ABS_RZ in abs_codes))
-            ) or (e.ABS_BRAKE in abs_codes or e.ABS_GAS in abs_codes)
+                (has_rx_ry and ((e.ABS_Z in abs_codes) or (e.ABS_RZ in abs_codes)))
+                or (e.ABS_BRAKE in abs_codes)
+                or (e.ABS_GAS in abs_codes)
+            )
 
             found.append(
                 GamepadInfo(
@@ -127,12 +145,13 @@ def list_gamepads() -> list[GamepadInfo]:
 class GamepadEventDecoder:
     """Translates raw evdev (ev_type, code, value) events into normalized GamepadEvents.
 
-    Handles Xbox, DualShock 4 / DualSense, Nintendo Switch Pro, and generic Bluetooth/D-Input
-    gamepads, including:
-      - Trigger hysteresis (ABS_Z / ABS_RZ / ABS_BRAKE / ABS_GAS)
-      - Deduplicating DualShock/DualSense simultaneous BTN_TL2 + ABS_Z events
-      - D-pad via either ABS_HAT0X/Y or BTN_DPAD_*
-      - D-input fallback where right stick is on ABS_Z/ABS_RZ when ABS_RX/ABS_RY are absent
+    Fixes cross-controller edge cases:
+    - Single-source trigger locking per side (`l2_source`, `r2_source`) so controllers
+      that emit BOTH digital BTN_TL2/BTN_TR2 AND analog ABS_Z/ABS_RZ/ABS_BRAKE/ABS_GAS
+      (DualShock 4, DualSense, Xbox Bluetooth hid-microsoft, 8BitDo, GameSir, Flydigi)
+      NEVER fight each other and accidentally release a held skill!
+    - Signed-axis baseline calibration so resting triggers at 0 never stick at 50%.
+    - Supports both standard X-Input (RX/RY + Z/RZ) and Bluetooth/D-Input (Z/RZ RS + BRAKE/GAS or digital L2/R2).
     """
 
     def __init__(
@@ -148,7 +167,29 @@ class GamepadEventDecoder:
         self.axes = axes
         self.settings = settings or GamepadSettings()
         self.use_z_as_right_stick = self.settings.swap_dinput_right_stick or (not has_rx_ry)
-        self.has_analog_triggers = has_analog_triggers and not self.use_z_as_right_stick
+
+        # Lock L2 and R2 each to ONE authoritative source so two codes can never conflict!
+        if self.use_z_as_right_stick:
+            self.l2_source: str = "ABS_BRAKE" if (has_analog_triggers and e.ABS_BRAKE in axes) else "BTN_TL2"
+            self.r2_source: str = "ABS_GAS" if (has_analog_triggers and e.ABS_GAS in axes) else "BTN_TR2"
+        else:
+            if has_analog_triggers and e.ABS_Z in axes:
+                self.l2_source = "ABS_Z"
+            elif has_analog_triggers and e.ABS_BRAKE in axes:
+                self.l2_source = "ABS_BRAKE"
+            else:
+                self.l2_source = "BTN_TL2"
+
+            if has_analog_triggers and e.ABS_RZ in axes:
+                self.r2_source = "ABS_RZ"
+            elif has_analog_triggers and e.ABS_GAS in axes:
+                self.r2_source = "ABS_GAS"
+            else:
+                self.r2_source = "BTN_TR2"
+
+        self.has_analog_triggers = (
+            self.l2_source != "BTN_TL2" or self.r2_source != "BTN_TR2"
+        )
 
         self.lx = 0.0
         self.ly = 0.0
@@ -179,9 +220,6 @@ class GamepadEventDecoder:
             e.BTN_DPAD_LEFT: "DPAD_LEFT",
             e.BTN_DPAD_RIGHT: "DPAD_RIGHT",
         }
-        # Note: On Linux evdev, Xbox/PlayStation X & Y constants can be mapped as:
-        # BTN_NORTH (307) = X on Xbox / Triangle on PS; BTN_WEST (308) = Y on Xbox / Square on PS.
-        # Keep BTN_NORTH -> X and BTN_WEST -> Y consistently (standard xpad convention: BTN_X=307=BTN_NORTH, BTN_Y=308=BTN_WEST).
         self._key_map[e.BTN_X] = "X"
         self._key_map[e.BTN_Y] = "Y"
 
@@ -213,18 +251,21 @@ class GamepadEventDecoder:
         out: list[GamepadEvent] = []
 
         if ev_type == e.EV_KEY:
-            if value == 2:  # Ignore key repeat
+            if value == 2:  # Ignore key auto-repeat
                 return out
             logical = self._key_map.get(code)
             if logical is None:
                 return out
-            # Avoid double-triggering L2/R2 on DualShock/DualSense which emit both BTN_TL2 and ABS_Z
-            if logical in ("L2", "R2") and self.has_analog_triggers:
-                # Only use digital trigger if analog axis wasn't present for this side
-                axis_code = e.ABS_Z if logical == "L2" else e.ABS_RZ
-                alt_code = e.ABS_BRAKE if logical == "L2" else e.ABS_GAS
-                if axis_code in self.axes or alt_code in self.axes:
-                    return out
+            if logical == "L2" and self.l2_source != "BTN_TL2":
+                return out
+            if logical == "R2" and self.r2_source != "BTN_TR2":
+                return out
+            if logical == "L2":
+                self.l2_val = 1.0 if value == 1 else 0.0
+                out.append(GamepadEvent(kind="trigger", button="L2", value=self.l2_val))
+            elif logical == "R2":
+                self.r2_val = 1.0 if value == 1 else 0.0
+                out.append(GamepadEvent(kind="trigger", button="R2", value=self.r2_val))
             self._emit_button_if_changed(logical, value == 1, out)
             return out
 
@@ -246,17 +287,17 @@ class GamepadEventDecoder:
                 if self.use_z_as_right_stick:
                     self.rx = normalize_stick(value, axis)
                     out.append(GamepadEvent(kind="right_stick", x=self.rx, y=self.ry))
-                else:
+                elif self.l2_source == "ABS_Z":
                     self._update_analog_trigger("L2", normalize_trigger(value, axis), out)
             elif code == e.ABS_RZ and axis is not None:
                 if self.use_z_as_right_stick:
                     self.ry = normalize_stick(value, axis)
                     out.append(GamepadEvent(kind="right_stick", x=self.rx, y=self.ry))
-                else:
+                elif self.r2_source == "ABS_RZ":
                     self._update_analog_trigger("R2", normalize_trigger(value, axis), out)
-            elif code == e.ABS_BRAKE and axis is not None:
+            elif code == e.ABS_BRAKE and axis is not None and self.l2_source == "ABS_BRAKE":
                 self._update_analog_trigger("L2", normalize_trigger(value, axis), out)
-            elif code == e.ABS_GAS and axis is not None:
+            elif code == e.ABS_GAS and axis is not None and self.r2_source == "ABS_GAS":
                 self._update_analog_trigger("R2", normalize_trigger(value, axis), out)
             elif code == e.ABS_HAT0X:
                 self._hat_x = value
@@ -271,7 +312,7 @@ class GamepadEventDecoder:
 
 
 class GamepadReaderThread(threading.Thread):
-    """Background evdev polling loop with clean stop signaling and disconnect handling."""
+    """Background evdev polling loop with exclusive EVIOCGRAB and clean disconnect handling."""
 
     def __init__(
         self,
@@ -279,14 +320,16 @@ class GamepadReaderThread(threading.Thread):
         settings: GamepadSettings,
         on_event: Callable[[GamepadEvent], None],
         on_error: Callable[[str], None] | None = None,
-        grab: bool = False,
+        grab: bool | None = None,
+        on_log: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(daemon=True, name="WayPad-GamepadReader")
         self.device_path = device_path
         self.settings = settings
         self.on_event = on_event
         self.on_error = on_error
-        self.grab = grab
+        self.grab = settings.grab_gamepad if grab is None else grab
+        self.on_log = on_log
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -296,24 +339,38 @@ class GamepadReaderThread(threading.Thread):
         from evdev import InputDevice, ecodes as e
 
         dev = None
+        grabbed = False
         try:
             dev = InputDevice(self.device_path)
             if self.grab:
                 try:
                     dev.grab()
-                except OSError:
-                    log.warning("Could not grab gamepad exclusively; continuing shared read.")
+                    grabbed = True
+                    log.info("Exclusive EVIOCGRAB enabled on %s", dev.name)
+                    if self.on_log:
+                        self.on_log(f"Đã khóa độc quyền tay cầm (EVIOCGRAB): {dev.name}")
+                except OSError as exc:
+                    log.warning("Could not grab gamepad exclusively: %s", exc)
+                    if self.on_log:
+                        self.on_log(f"Cảnh báo: không thể khóa EVIOCGRAB ({exc}), tiếp tục đọc chia sẻ.")
 
             caps = dev.capabilities()
             abs_list = caps.get(e.EV_ABS, [])
             axes = {
-                code: AxisRange(min_val=info.min, max_val=info.max, flat=info.flat)
+                code: AxisRange(
+                    min_val=info.min,
+                    max_val=info.max,
+                    flat=info.flat,
+                    rest_val=info.value,
+                )
                 for code, info in abs_list
             }
             has_rx_ry = (e.ABS_RX in axes) and (e.ABS_RY in axes)
             has_analog_triggers = (
-                has_rx_ry and ((e.ABS_Z in axes) or (e.ABS_RZ in axes))
-            ) or (e.ABS_BRAKE in axes or e.ABS_GAS in axes)
+                (has_rx_ry and ((e.ABS_Z in axes) or (e.ABS_RZ in axes)))
+                or (e.ABS_BRAKE in axes)
+                or (e.ABS_GAS in axes)
+            )
 
             decoder = GamepadEventDecoder(
                 axes=axes,
@@ -321,6 +378,11 @@ class GamepadReaderThread(threading.Thread):
                 has_rx_ry=has_rx_ry,
                 has_analog_triggers=has_analog_triggers,
             )
+            if self.on_log:
+                rs_mode = "ABS_Z/RZ (D-Input/BT)" if decoder.use_z_as_right_stick else "ABS_RX/RY"
+                self.on_log(
+                    f"Cấu hình tay cầm: RS={rs_mode} | L2={decoder.l2_source} | R2={decoder.r2_source}"
+                )
 
             while not self._stop_event.is_set():
                 r, _, _ = select.select([dev.fd], [], [], 0.05)
@@ -343,7 +405,7 @@ class GamepadReaderThread(threading.Thread):
                     self.on_error(msg)
         finally:
             if dev is not None:
-                if self.grab:
+                if grabbed:
                     try:
                         dev.ungrab()
                     except OSError:

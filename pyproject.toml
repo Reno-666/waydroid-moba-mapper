@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "waypad-moba"
-version = "1.0.0"
+version = "1.1.0"
 description = "ShootingPlus V3-style Gamepad-to-Touch MOBA mapper for Waydroid on Linux (L1/L2/R1/R2 + Right-Stick Skill Aim)"
 readme = "README.md"
 license = "MIT"

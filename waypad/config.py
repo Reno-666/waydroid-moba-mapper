@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 ActionType = Literal["skill_aim", "tap", "cancel", "turbo_tap"]
+TouchBackendMode = Literal["waydroid", "uinput"]
 
 DEFAULT_PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
 USER_CONFIG_DIR = Path.home() / ".config" / "waypad-moba"
@@ -55,11 +56,13 @@ BUTTON_BADGE_COLORS: dict[str, str] = {
 
 @dataclass
 class ViewportConfig:
-    """Maps normalized [0..1] game canvas coordinates into the compositor/uinput display space.
+    """Maps normalized [0..1] game canvas coordinates into display/uinput space.
 
     For fullscreen Waydroid on a single monitor, keep defaults (0, 0, screen_w, screen_h).
-    For windowed Waydroid or multi-monitor setups, set offset_x/y and width/height to the
-    Waydroid window rectangle inside the full virtual desktop (desktop_width x desktop_height).
+    For windowed Waydroid or multi-monitor setups in uinput mode, set offset_x/y and
+    width/height to the Waydroid window rectangle inside desktop_width x desktop_height.
+    In Waydroid Direct mode (/dev/input/wl_touch_events), normalized [0..1] maps straight
+    into Android's exact display_width x display_height regardless of window position!
     """
 
     desktop_width: int = 1920
@@ -102,10 +105,7 @@ class ViewportConfig:
         dy: float,
         radius_norm_h: float,
     ) -> tuple[float, float]:
-        """Offset (cx, cy) by vector (dx, dy) with a circular screen radius expressed as a fraction of viewport height.
-
-        Using height-relative radius keeps stick circles perfectly round on 16:9 / 21:9 screens.
-        """
+        """Offset (cx, cy) by vector (dx, dy) with a circular screen radius expressed as a fraction of viewport height."""
         ar = self.aspect_ratio
         rx = radius_norm_h / ar
         ry = radius_norm_h
@@ -161,9 +161,10 @@ class ButtonMapping:
     aim_radius: float = 0.17             # Aim drag radius (fraction of height) for skill_aim
     aim_deadzone: float = 0.12           # Right-stick deadzone for this skill
     aim_curve: float = 1.0               # Aim response curve
-    aim_start_delay_ms: int = 12         # Short delay between skill DOWN and first RS drag
+    aim_start_delay_ms: int = 16         # Short delay between skill DOWN and first RS drag
     turbo_hz: float = 8.0                # Tap frequency when action == "turbo_tap"
     invert_aim_y: bool = False           # Invert vertical aim if desired
+    keep_last_aim: bool = False          # Keep last aimed vector if RS relaxes back into deadzone
     color: str = ""                      # Hex color in UI (empty -> default by button)
 
     @property
@@ -173,14 +174,21 @@ class ButtonMapping:
 
 @dataclass
 class GamepadSettings:
-    """Gamepad hardware & trigger calibration parameters."""
+    """Gamepad hardware, trigger calibration & backend parameters."""
 
     trigger_press_threshold: float = 0.40     # L2/R2 analog press threshold [0..1]
     trigger_release_threshold: float = 0.22   # L2/R2 hysteresis release threshold
     right_stick_deadzone: float = 0.12        # Global fallback RS deadzone
     swap_dinput_right_stick: bool = False     # For D-Input pads mapping RS to ABS_Z/ABS_RZ
+    grab_gamepad: bool = True                 # Exclusive EVIOCGRAB (prevents Steam/Waydroid double-input!)
+    touch_backend: TouchBackendMode = "waydroid"  # "waydroid" (direct FIFO) or "uinput" (Wayland virtual touch)
     overlay_opacity: float = 0.45             # HUD overlay opacity in Play Mode
     poll_rate_hz: int = 120                   # Smooth tick rate for interpolation & turbo
+
+
+def _filter_dataclass_kwargs(cls: type, data: dict[str, Any]) -> dict[str, Any]:
+    valid = set(cls.__dataclass_fields__.keys())
+    return {k: v for k, v in data.items() if k in valid}
 
 
 @dataclass
@@ -221,12 +229,15 @@ class Profile:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Profile":
-        viewport = ViewportConfig(**data.get("viewport", {}))
-        joystick = JoystickConfig(**data.get("joystick", {}))
-        camera_pan = CameraPanConfig(**data.get("camera_pan", {}))
-        cancel_zone = CancelZoneConfig(**data.get("cancel_zone", {}))
-        gamepad = GamepadSettings(**data.get("gamepad", {}))
-        mappings = [ButtonMapping(**m) for m in data.get("mappings", [])]
+        viewport = ViewportConfig(**_filter_dataclass_kwargs(ViewportConfig, data.get("viewport", {})))
+        joystick = JoystickConfig(**_filter_dataclass_kwargs(JoystickConfig, data.get("joystick", {})))
+        camera_pan = CameraPanConfig(**_filter_dataclass_kwargs(CameraPanConfig, data.get("camera_pan", {})))
+        cancel_zone = CancelZoneConfig(**_filter_dataclass_kwargs(CancelZoneConfig, data.get("cancel_zone", {})))
+        gamepad = GamepadSettings(**_filter_dataclass_kwargs(GamepadSettings, data.get("gamepad", {})))
+        mappings = [
+            ButtonMapping(**_filter_dataclass_kwargs(ButtonMapping, m))
+            for m in data.get("mappings", [])
+        ]
         return cls(
             name=data.get("name", "Custom Profile"),
             game=data.get("game", "MOBA"),

@@ -19,7 +19,8 @@ from waypad.config import (
 from waypad.engine import MobaMapperEngine
 from waypad.gamepad import GamepadReaderThread, list_gamepads
 from waypad.simulator import run_simulation
-from waypad.uinput_touch import UInputTouchDevice
+from waypad.uinput_touch import BaseTouchBackend, UInputTouchDevice
+from waypad.waydroid_touch import WaydroidDirectTouchDevice, is_waydroid_available
 
 
 def _load_profile(profile_arg: str | None) -> Profile:
@@ -27,7 +28,6 @@ def _load_profile(profile_arg: str | None) -> Profile:
         p = Path(profile_arg)
         if p.is_file():
             return Profile.load(p)
-        # Allow passing short preset name e.g. "lien_quan_mobile"
         for stem, candidate in discover_profiles():
             if stem == profile_arg:
                 return Profile.load(candidate)
@@ -39,6 +39,24 @@ def _load_profile(profile_arg: str | None) -> Profile:
     return create_default_lien_quan_profile()
 
 
+def _create_touch_backend(profile: Profile, backend_choice: str) -> tuple[BaseTouchBackend, str]:
+    mode = backend_choice
+    if mode == "auto":
+        mode = profile.gamepad.touch_backend if is_waydroid_available() else "uinput"
+
+    if mode == "waydroid":
+        try:
+            dev = WaydroidDirectTouchDevice(profile.viewport)
+            return dev, f"Waydroid Direct ({dev.display_width}x{dev.display_height} -> /dev/input/wl_touch_events)"
+        except Exception as exc:
+            if backend_choice == "waydroid":
+                raise
+            print(f"[Cảnh báo] Waydroid Direct chưa sẵn sàng ({exc}), tự chuyển sang uinput...", file=sys.stderr)
+
+    dev_ui = UInputTouchDevice(profile.viewport)
+    return dev_ui, f"Linux uinput MT-B ({profile.viewport.width}x{profile.viewport.height})"
+
+
 def _cmd_list_devices() -> int:
     gps = list_gamepads()
     if not gps:
@@ -48,7 +66,7 @@ def _cmd_list_devices() -> int:
     print(f"Tìm thấy {len(gps)} tay cầm:")
     for gp in gps:
         trig = "Analog L2/R2" if gp.has_analog_triggers else "Digital L2/R2"
-        rs = "RX/RY" if gp.has_rx_ry else "D-Input Z/RZ"
+        rs = "RX/RY" if gp.has_rx_ry else "D-Input/BT Z/RZ"
         print(f"  - {gp.path}: {gp.name} [{trig}, RS={rs}]")
     return 0
 
@@ -76,6 +94,11 @@ def _cmd_cli(args: argparse.Namespace) -> int:
         profile.viewport.width = args.width
         profile.viewport.height = args.height
 
+    if args.no_grab:
+        profile.gamepad.grab_gamepad = False
+    elif args.grab:
+        profile.gamepad.grab_gamepad = True
+
     device_path = args.device
     if not device_path:
         gps = list_gamepads()
@@ -85,8 +108,13 @@ def _cmd_cli(args: argparse.Namespace) -> int:
         device_path = gps[0].path
         print(f"Tự động chọn tay cầm: {gps[0].name} ({device_path})")
 
-    touch = UInputTouchDevice(profile.viewport)
-    engine = MobaMapperEngine(profile, touch)
+    touch, backend_desc = _create_touch_backend(profile, args.backend)
+
+    def _on_log(msg: str) -> None:
+        if args.debug_events:
+            print(f"[EVENT] {msg}", flush=True)
+
+    engine = MobaMapperEngine(profile, touch, on_log=_on_log)
     engine.start_ticker()
 
     stop_flag = [False]
@@ -106,14 +134,16 @@ def _cmd_cli(args: argparse.Namespace) -> int:
         settings=profile.gamepad,
         on_event=engine.handle_event,
         on_error=_on_err,
-        grab=args.grab,
+        grab=profile.gamepad.grab_gamepad,
+        on_log=_on_log,
     )
     reader.start()
 
     print(f"=== {__app_name__} v{__version__} (CLI Mode) ===")
     print(f"Profile : {profile.name}")
-    print(f"Màn hình: {profile.viewport.width}x{profile.viewport.height}")
-    print("Đang chạy... Giữ L1/L2/R1/R2 + xoay Analog Phải để ngắm chiêu. Nhấn Ctrl+C để dừng.")
+    print(f"Backend : {backend_desc}")
+    print(f"Grab    : {'BẬT (EVIOCGRAB)' if profile.gamepad.grab_gamepad else 'TẮT'}")
+    print("Đang chạy... Giữ L1/L2/R1/R2 + xoay Analog Phải để ngắm chiêu, bấm B để hủy. Ctrl+C để dừng.")
 
     try:
         while not stop_flag[0]:
@@ -168,18 +198,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"{__app_name__} {__version__}")
     parser.add_argument("--cli", action="store_true", help="Chạy ở chế độ dòng lệnh (không mở GUI)")
     parser.add_argument(
+        "--backend",
+        choices=("auto", "waydroid", "uinput"),
+        default="auto",
+        help="Backend bơm cảm ứng: waydroid (trực tiếp /dev/input/wl_touch_events - khuyên dùng), uinput, hoặc auto",
+    )
+    parser.add_argument(
         "--simulate",
         action="store_true",
         help="Chạy mô phỏng combo MOBA (LS + L1/R1/R2 xoay RS + B hủy chiêu) không cần tay cầm thật",
     )
+    parser.add_argument("--debug-events", action="store_true", help="In chi tiết từng sự kiện phím & cảm ứng ra terminal")
     parser.add_argument("--list-devices", action="store_true", help="Liệt kê các tay cầm đang kết nối")
     parser.add_argument("--list-profiles", action="store_true", help="Liệt kê các profile game có sẵn")
     parser.add_argument("-p", "--profile", type=str, default=None, help="Đường dẫn hoặc tên profile JSON")
     parser.add_argument("-d", "--device", type=str, default=None, help="Đường dẫn tay cầm (vd: /dev/input/event12)")
     parser.add_argument("--width", type=int, default=None, help="Chiều rộng màn hình Waydroid")
     parser.add_argument("--height", type=int, default=None, help="Chiều cao màn hình Waydroid")
-    parser.add_argument("--grab", action="store_true", help="Chiếm quyền độc quyền tay cầm (evdev grab)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Hiện log chi tiết")
+    parser.add_argument("--grab", action="store_true", help="Bật khóa độc quyền tay cầm (mặc định BẬT)")
+    parser.add_argument("--no-grab", action="store_true", help="Tắt khóa độc quyền tay cầm")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Hiện log hệ thống chi tiết")
     return parser
 
 

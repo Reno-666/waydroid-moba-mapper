@@ -1,9 +1,10 @@
-"""Virtual Multi-Touch Touchscreen backend over Linux uinput (Protocol B) + Mock backend."""
+"""Virtual Multi-Touch Touchscreen backends: fixed Linux uinput MT-B + Mock backend."""
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -27,7 +28,7 @@ class TouchPoint:
 
 
 class TouchBackend(Protocol):
-    """Abstract multi-touch output interface (real uinput or dry-run simulator)."""
+    """Abstract multi-touch output interface (Waydroid Direct, uinput, or simulator)."""
 
     def touch_down(self, slot: int, nx: float, ny: float, tag: str = "") -> TouchPoint: ...
     def touch_move(self, slot: int, nx: float, ny: float) -> TouchPoint | None: ...
@@ -39,14 +40,17 @@ class TouchBackend(Protocol):
 
 
 class BaseTouchBackend:
-    """Shared Protocol-B slot state machine, primary-finger tracking, and thread safety."""
+    """Shared Protocol-B slot state machine with round-robin slot allocation & thread safety."""
 
-    def __init__(self, viewport: ViewportConfig | None = None) -> None:
+    def __init__(self, viewport: ViewportConfig | None = None, abs_max_x: int = ABS_MAX, abs_max_y: int = ABS_MAX) -> None:
         self._viewport = viewport or ViewportConfig()
+        self._abs_max_x = abs_max_x
+        self._abs_max_y = abs_max_y
         self._lock = threading.RLock()
         self._slots: dict[int, TouchPoint] = {}
         self._tracking_counter: int = 1
         self._primary_slot: int | None = None
+        self._rr_cursor: int = 1  # Round-robin cursor across slots 1..9 to avoid rapid reuse races
 
     def set_viewport(self, viewport: ViewportConfig) -> None:
         with self._lock:
@@ -60,11 +64,22 @@ class BaseTouchBackend:
             }
 
     def allocate_slot(self, reserved_slots: set[int] | None = None) -> int:
-        """Allocate the lowest unused MT slot (defaulting to slots 1..9 when slot 0 is reserved)."""
+        """Allocate a free MT slot using round-robin so consecutive skill presses never race on the same slot."""
         reserved = reserved_slots or set()
         with self._lock:
-            for slot in range(MAX_SLOTS):
-                if slot not in reserved and slot not in self._slots:
+            candidates = [s for s in range(MAX_SLOTS) if s not in reserved]
+            if not candidates:
+                raise RuntimeError("No candidate multi-touch slots available.")
+            start_idx = 0
+            for idx, s in enumerate(candidates):
+                if s >= self._rr_cursor:
+                    start_idx = idx
+                    break
+            ordered = candidates[start_idx:] + candidates[:start_idx]
+            for slot in ordered:
+                if slot not in self._slots:
+                    next_idx = (candidates.index(slot) + 1) % len(candidates)
+                    self._rr_cursor = candidates[next_idx]
                     return slot
         raise RuntimeError("No free multi-touch slots available (all 10 slots active).")
 
@@ -74,11 +89,18 @@ class BaseTouchBackend:
             self._tracking_counter = 1
         return self._tracking_counter
 
+    def _norm_to_coords(self, nx: float, ny: float) -> tuple[int, int]:
+        if self._abs_max_x == self._abs_max_y:
+            return self._viewport.norm_to_uinput(nx, ny, self._abs_max_x)
+        nx_c = max(0.0, min(1.0, nx))
+        ny_c = max(0.0, min(1.0, ny))
+        return int(round(nx_c * self._abs_max_x)), int(round(ny_c * self._abs_max_y))
+
     def touch_down(self, slot: int, nx: float, ny: float, tag: str = "") -> TouchPoint:
         with self._lock:
             if not (0 <= slot < MAX_SLOTS):
                 raise ValueError(f"Invalid MT slot: {slot}")
-            ux, uy = self._viewport.norm_to_uinput(nx, ny, ABS_MAX)
+            ux, uy = self._norm_to_coords(nx, ny)
             was_empty = len(self._slots) == 0
             tid = self._next_tracking_id()
             pt = TouchPoint(
@@ -103,7 +125,7 @@ class BaseTouchBackend:
                 return None
             nx = max(0.0, min(1.0, nx))
             ny = max(0.0, min(1.0, ny))
-            ux, uy = self._viewport.norm_to_uinput(nx, ny, ABS_MAX)
+            ux, uy = self._norm_to_coords(nx, ny)
             if ux == pt.ux and uy == pt.uy:
                 pt.nx, pt.ny = nx, ny
                 return pt
@@ -140,10 +162,14 @@ class BaseTouchBackend:
 
 
 class UInputTouchDevice(BaseTouchBackend):
-    """Real Linux uinput virtual multi-touch screen compatible with Wayland & Waydroid.
+    """Real Linux uinput virtual multi-touch screen (strict Protocol B, clean for libinput & Wayland).
 
-    Advertises INPUT_PROP_DIRECT, EV_KEY/BTN_TOUCH, single-touch ABS_X/ABS_Y fallback,
-    and full Multi-Touch Protocol B events so libinput classifies it as a native touchscreen.
+    Key stability fixes over naive uinput touchscreens:
+    - Does NOT declare ABS_MT_TOUCH_MAJOR or ABS_MT_PRESSURE (prevents Waydroid EventHub
+      out-of-range touch-major > 15 issues and prevents libinput palm rejection canceling touches).
+    - Emits pure MT-B slot updates (no competing single-touch ABS_X/ABS_Y jumps during multi-finger).
+    - Waits briefly after UI_DEV_CREATE so udev/libinput finishes attaching ID_INPUT_TOUCHSCREEN.
+    - Guarantees position events are never silently deduplicated by kernel input.c on repeated taps.
     """
 
     def __init__(
@@ -151,7 +177,7 @@ class UInputTouchDevice(BaseTouchBackend):
         viewport: ViewportConfig | None = None,
         device_name: str = "WayPad-MOBA-Touchscreen",
     ) -> None:
-        super().__init__(viewport)
+        super().__init__(viewport, abs_max_x=ABS_MAX, abs_max_y=ABS_MAX)
         try:
             from evdev import AbsInfo, UInput, ecodes as e
         except ImportError as exc:
@@ -160,16 +186,19 @@ class UInputTouchDevice(BaseTouchBackend):
             ) from exc
 
         self._e = e
+        self._last_slot_xy: dict[int, tuple[int, int]] = {}
+        self._current_slot: int = -1
+
+        # Declare ABS_X/Y in capabilities so both older and newer libinput versions set is_mt=1,
+        # while emitting pure MT-B ABS_MT_* events during operation.
         cap = {
             e.EV_ABS: [
-                (e.ABS_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 100)),
-                (e.ABS_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 100)),
+                (e.ABS_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
+                (e.ABS_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
                 (e.ABS_MT_SLOT, AbsInfo(0, 0, MAX_SLOTS - 1, 0, 0, 0)),
                 (e.ABS_MT_TRACKING_ID, AbsInfo(0, 0, 65535, 0, 0, 0)),
-                (e.ABS_MT_POSITION_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 100)),
-                (e.ABS_MT_POSITION_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 100)),
-                (e.ABS_MT_TOUCH_MAJOR, AbsInfo(0, 0, 255, 0, 0, 0)),
-                (e.ABS_MT_PRESSURE, AbsInfo(0, 0, 255, 0, 0, 0)),
+                (e.ABS_MT_POSITION_X, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
+                (e.ABS_MT_POSITION_Y, AbsInfo(0, 0, ABS_MAX, 0, 0, 0)),
             ],
             e.EV_KEY: [e.BTN_TOUCH],
         }
@@ -190,20 +219,29 @@ class UInputTouchDevice(BaseTouchBackend):
                 f"Không thể tạo thiết bị ảo /dev/uinput ({exc}). "
                 "Kiểm tra kernel module 'uinput' đã được nạp: sudo modprobe uinput"
             ) from exc
-        log.info("Created uinput virtual touchscreen: %s", device_name)
+
+        # Give udev & libinput time to classify ID_INPUT_TOUCHSCREEN before injecting touches
+        time.sleep(0.15)
+        log.info("Created clean MT-B uinput virtual touchscreen: %s", device_name)
+
+    def _select_slot(self, slot: int) -> None:
+        if self._current_slot != slot:
+            self._ui.write(self._e.EV_ABS, self._e.ABS_MT_SLOT, slot)
+            self._current_slot = slot
 
     def _emit_down(self, pt: TouchPoint, first_finger: bool, is_primary: bool) -> None:
         e = self._e
         ui = self._ui
-        ui.write(e.EV_ABS, e.ABS_MT_SLOT, pt.slot)
+        ux, uy = pt.ux, pt.uy
+        # Avoid kernel input_handle_abs_event dropping identical POS_X/Y on slot reuse
+        if self._last_slot_xy.get(pt.slot) == (ux, uy):
+            ux = ux + 1 if ux < ABS_MAX else ux - 1
+        self._last_slot_xy[pt.slot] = (ux, uy)
+
+        self._select_slot(pt.slot)
         ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, pt.tracking_id)
-        ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, pt.ux)
-        ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, pt.uy)
-        ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MAJOR, 24)
-        ui.write(e.EV_ABS, e.ABS_MT_PRESSURE, 128)
-        if is_primary:
-            ui.write(e.EV_ABS, e.ABS_X, pt.ux)
-            ui.write(e.EV_ABS, e.ABS_Y, pt.uy)
+        ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, ux)
+        ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, uy)
         if first_finger:
             ui.write(e.EV_KEY, e.BTN_TOUCH, 1)
         ui.syn()
@@ -211,18 +249,16 @@ class UInputTouchDevice(BaseTouchBackend):
     def _emit_move(self, pt: TouchPoint, is_primary: bool) -> None:
         e = self._e
         ui = self._ui
-        ui.write(e.EV_ABS, e.ABS_MT_SLOT, pt.slot)
+        self._last_slot_xy[pt.slot] = (pt.ux, pt.uy)
+        self._select_slot(pt.slot)
         ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, pt.ux)
         ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, pt.uy)
-        if is_primary:
-            ui.write(e.EV_ABS, e.ABS_X, pt.ux)
-            ui.write(e.EV_ABS, e.ABS_Y, pt.uy)
         ui.syn()
 
     def _emit_up(self, slot: int, last_finger: bool) -> None:
         e = self._e
         ui = self._ui
-        ui.write(e.EV_ABS, e.ABS_MT_SLOT, slot)
+        self._select_slot(slot)
         ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
         if last_finger:
             ui.write(e.EV_KEY, e.BTN_TOUCH, 0)

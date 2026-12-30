@@ -2,7 +2,9 @@
 
 Ứng dụng map tay cầm sang cảm ứng đa điểm (tương tự **ShootingPlus V3**) thiết kế riêng cho game **MOBA trên Waydroid** (Liên Quân Mobile / Arena of Valor, LMHT: Tốc Chiến / Wild Rift, Mobile Legends: Bang Bang).
 
-Hoạt động ở tầng nhân Linux (**`evdev` + `uinput` Multi-Touch Protocol B** với `INPUT_PROP_DIRECT`), không cần root Android, không cần ADB, độ trễ gần như bằng 0.
+Hỗ trợ **2 cơ chế cảm ứng đa điểm 10 ngón**:
+1. **Waydroid Direct (`/dev/input/wl_touch_events` — khuyên dùng, mặc định):** Bơm trực tiếp gói tin Linux `struct input_event` (MT Protocol B) vào Android InputFlinger của Waydroid giống hệt `wayland-hwc.cpp` — **vượt qua hoàn toàn** lỗi mất đa điểm khi vừa chạy vừa bấm chiêu (`waydroid#1161`), lỗi X11/Weston biến cảm ứng thành chuột đơn điểm, và không bị lệch tọa độ khi dùng đa màn hình.
+2. **Linux `uinput` MT-B (dự phòng):** Tạo màn hình cảm ứng ảo ở tầng nhân Linux (`INPUT_PROP_DIRECT`, MT Protocol B sạch không có `ABS_MT_TOUCH_MAJOR` quá ngưỡng hay nhiễu đơn điểm `ABS_X/Y`).
 
 ![WayPad MOBA Studio Preview](assets/studio_preview.png)
 
@@ -11,21 +13,23 @@ Hoạt động ở tầng nhân Linux (**`evdev` + `uinput` Multi-Touch Protocol
 ## ✨ Tính năng nổi bật
 
 - **Cơ chế ngắm chiêu chuẩn MOBA (`L1 / L2 / R1 / R2` + Analog Phải):**
-  - Nhấn giữ **`L1` / `L2` / `R1` / `R2`** $\rightarrow$ chạm vào tâm nút chiêu.
-  - Đang giữ + gạt **Analog Phải (`RS`)** $\rightarrow$ kéo xoay hướng chiêu mượt mà (có *smart initial aim delay* ~12 ms để game không bỏ sót hướng kéo khi xoay nhanh).
-  - Thả nút chiêu $\rightarrow$ nhấc ngón tay để tung chiêu chuẩn hướng.
+  - Nhấn giữ **`L1` / `L2` / `R1` / `R2`** → chạm và giữ vào tâm nút chiêu (chờ xoay hướng, không tự tung sớm).
+  - Đang giữ + gạt **Analog Phải (`RS`)** → kéo xoay hướng chiêu mượt mà (có *smart initial aim delay* ~16 ms + bước trung gian giúp game MOBA luôn nhận chế độ kéo định hướng).
+  - Thả nút chiêu → nhấc ngón tay để tung chiêu chuẩn hướng.
+  - Tùy chọn **Giữ hướng ngắm cuối khi nhả RS (`keep_last_aim`)** nếu tay cầm hay tự bật RS về giữa ngay lúc bạn thả chiêu.
 - **Hủy chiêu mượt (`B` / nút tùy chọn):**
   - Khi đang giữ chiêu, bấm **`B`** để tự động trượt ngón tay chiêu về **vùng Hủy chiêu (`✕ HỦY`)** theo nhiều bước mượt rồi thả ra — hủy chiêu 100% không bị lỡ tung.
-- **Di chuyển Analog Trái (`LS`) chuẩn vòng tròn:**
-  - Tự động cân bằng tỉ lệ màn hình (`aspect ratio`) để vòng kéo tròn đều trên màn 16:9 / 21:9, hỗ trợ deadzone mượt và tùy chọn chạm tâm trước cho Joystick nổi.
-- **Cảm ứng đa điểm thật (Multi-Touch Protocol B, 10 ngón):**
-  - Cấp phát slot linh hoạt: vừa chạy bằng `LS` (Slot 0), vừa giữ chiêu `R1/R2` xoay hướng, vừa bấm **`L2` Tốc Biến** hoặc **`A` đánh thường** cùng lúc không bao giờ đụng ngón hay kẹt cảm ứng.
+- **Di chuyển Analog Trái (`LS`) độc lập hoàn toàn (Slot 0):**
+  - Tự động cân bằng tỉ lệ màn hình (`aspect ratio`) để vòng kéo tròn đều trên màn 16:9 / 21:9, hỗ trợ deadzone mượt và chạm tâm trước cho Joystick nổi.
+  - Cấp phát slot xoay vòng (round-robin Slot 1–9) cho chiêu & đòn đánh nên **vừa di chuyển bằng `LS` vừa giữ chiêu xoay `RS` vừa bấm Tốc Biến / Đánh thường cùng lúc** không bao giờ ngắt di chuyển hay đụng ngón.
+- **Khóa độc quyền tay cầm (`EVIOCGRAB` — mặc định BẬT):**
+  - Ngăn Steam, Desktop hoặc chính Waydroid đọc trùng tín hiệu tay cầm và gửi nhầm sự kiện chuột/phím làm hủy cảm ứng đang giữ.
 - **Giao diện kéo thả giống ShootingPlus V3 (PyQt6):**
   - Kéo thả từng nút trực tiếp trên canvas, cuộn chuột để chỉnh bán kính vòng xoay chiêu.
   - Nạp ảnh chụp màn hình game làm nền để căn tọa độ chuẩn từng pixel.
   - **Overlay trong suốt** đè thẳng lên cửa sổ Waydroid (có cả **Chế độ Chỉnh nút** và **Chế độ Chơi xuyên chuột**).
-  - **Chế độ Demo Ngắm Chiêu** & **Test Tay cầm** trực quan (radar 2 cần analog, thanh lực cò L2/R2, điểm chạm trực tiếp).
-- **Hỗ trợ rộng rãi các loại tay cầm:** Xbox, PlayStation (DualShock 4 / DualSense — tự khử trùng lặp `BTN_TL2 + ABS_Z`), Nintendo Switch Pro, Flydigi, GameSir và tay cầm Bluetooth/D-Input.
+  - Tab **📡 Test** có radar 2 cần analog, thanh lực cò L2/R2 và **Nhật ký sự kiện (Live Debug)** để chẩn đoán từng nút bấm theo thời gian thực.
+- **Hỗ trợ rộng rãi các loại tay cầm:** Xbox (USB & Bluetooth `hid-microsoft`/`xpadneo`), PlayStation (DualShock 4 / DualSense), Nintendo Switch Pro, 8BitDo, Flydigi, GameSir và tay cầm D-Input — tự khóa **1 nguồn duy nhất cho mỗi cò L2/R2** để tránh xung đột `BTN_TL2` và `ABS_Z/ABS_BRAKE`.
 - **3 Profile dựng sẵn:** Liên Quân Mobile, LMHT: Tốc Chiến, Mobile Legends: Bang Bang.
 
 ---
@@ -34,11 +38,11 @@ Hoạt động ở tầng nhân Linux (**`evdev` + `uinput` Multi-Touch Protocol
 
 | Tay cầm | Chức năng | Cơ chế |
 | :--- | :--- | :--- |
-| **Analog Trái (`LS`)** | Di chuyển | Multi-Touch Slot 0 |
-| **`L1`** + **Analog Phải (`RS`)** | **Chiêu 1** | Nhấn giữ $\rightarrow$ xoay RS ngắm $\rightarrow$ thả để tung |
-| **`R1`** + **Analog Phải (`RS`)** | **Chiêu 2** | Nhấn giữ $\rightarrow$ xoay RS ngắm $\rightarrow$ thả để tung |
-| **`R2`** + **Analog Phải (`RS`)** | **Chiêu 3 (Ulti)** | Nhấn giữ $\rightarrow$ xoay RS ngắm $\rightarrow$ thả để tung |
-| **`L2`** + **Analog Phải (`RS`)** | **Phép bổ trợ (Tốc Biến...)** | Nhấn giữ $\rightarrow$ xoay RS ngắm $\rightarrow$ thả để tung |
+| **Analog Trái (`LS`)** | Di chuyển | Multi-Touch Slot 0 (độc lập) |
+| **`L1`** + **Analog Phải (`RS`)** | **Chiêu 1** | Nhấn giữ → xoay RS ngắm → thả để tung |
+| **`R1`** + **Analog Phải (`RS`)** | **Chiêu 2** | Nhấn giữ → xoay RS ngắm → thả để tung |
+| **`R2`** + **Analog Phải (`RS`)** | **Chiêu 3 (Ulti)** | Nhấn giữ → xoay RS ngắm → thả để tung |
+| **`L2`** + **Analog Phải (`RS`)** | **Phép bổ trợ (Tốc Biến...)** | Nhấn giữ → xoay RS ngắm → thả để tung |
 | **`B`** | **Hủy chiêu** | Trượt chiêu đang giữ về nút ✕ Hủy |
 | **`A` / `X` / `Y`** | Đánh thường / Đánh lính / Đánh trụ | Chạm / Giữ |
 | **`D-Pad`** | Biến về, Hồi máu, Mua đồ nhanh, Nâng chiêu | Chạm |
@@ -47,9 +51,9 @@ Hoạt động ở tầng nhân Linux (**`evdev` + `uinput` Multi-Touch Protocol
 
 ---
 
-## 🚀 Cài đặt nhanh (Linux)
+## 🚀 Cài đặt & Cập nhật (Linux)
 
-### Cách 1: Cài tự động (khuyên dùng — chạy không cần `sudo`)
+### Cài mới tự động (khuyên dùng)
 ```bash
 git clone https://github.com/Reno-666/waydroid-moba-mapper.git
 cd waydroid-moba-mapper
@@ -58,7 +62,13 @@ chmod +x install.sh
 ```
 Sau khi chạy `./install.sh`, hãy **đăng xuất và đăng nhập lại** (hoặc chạy `newgrp input`) để quyền `/dev/uinput` và nhóm `input` có hiệu lực.
 
-### Cách 2: Chạy thủ công với Python venv
+### Cập nhật lên bản mới nhất
+```bash
+cd waydroid-moba-mapper
+git pull
+```
+
+### Cài thủ công với Python venv
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -71,37 +81,53 @@ sudo modprobe uinput
 ## ▶ Cách sử dụng
 
 ### 1. Mở giao diện Studio (giống ShootingPlus V3)
-```bash
-./run.sh
-# hoặc:
-python3 -m waypad
-```
-1. Chọn tay cầm của bạn ở góc trên trái (bấm `↻` nếu vừa kết nối Bluetooth).
-2. Chọn Profile game (`Liên Quân Mobile`, `LMHT: Tốc Chiến`, `MLBB`).
-3. Bấm **🖼 Ảnh nền Game** để nạp ảnh chụp màn hình game hoặc bấm **🪟 Overlay Waydroid** để kéo thả nút trực tiếp trên game, rồi bấm **💾 Lưu**.
-4. Bấm **▶ BẮT ĐẦU MAP** và mở Waydroid toàn màn hình để chiến!
+1. Mở Waydroid trước (`waydroid show-full-ui`) và vào game MOBA.
+2. Chạy WayPad MOBA:
+   ```bash
+   ./run.sh
+   # hoặc: python3 -m waypad
+   ```
+3. Chọn tay cầm ở góc trên trái (bấm `↻` nếu vừa kết nối Bluetooth) và chọn Profile game.
+4. Trong tab **🕹 Analog**, giữ mặc định:
+   - **Backend:** `Waydroid Direct (Đa điểm chuẩn 100%)`
+   - **Khóa độc quyền tay cầm (`EVIOCGRAB`):** BẬT
+5. Bấm **▶ BẮT ĐẦU MAP** (hệ thống sẽ hỏi mật khẩu `pkexec`/`sudo` 1 lần để mở cầu nối `waydroid shell` tới `/dev/input/wl_touch_events`).
 
-### 2. Chạy chế độ dòng lệnh (CLI — siêu nhẹ, không cần GUI)
+### 2. Chạy chế độ dòng lệnh (CLI — siêu nhẹ, kèm debug)
 ```bash
-python3 -m waypad --list-devices
-python3 -m waypad --list-profiles
-python3 -m waypad --cli -p lien_quan_mobile
+./run.sh --list-devices
+./run.sh --list-profiles
+
+# Mặc định dùng Waydroid Direct + EVIOCGRAB:
+./run.sh --cli -p lien_quan_mobile
+
+# In log từng nút bấm & slot cảm ứng theo thời gian thực để kiểm tra:
+./run.sh --cli -p lien_quan_mobile --debug-events
+
+# Hoặc ép dùng backend Linux uinput:
+./run.sh --cli -p lien_quan_mobile --backend uinput
 ```
 
 ### 3. Chạy mô phỏng kiểm tra (không cần tay cầm thật)
 ```bash
-python3 -m waypad --simulate -p lien_quan_mobile
+./run.sh --simulate -p lien_quan_mobile
 ```
 
 ---
 
-## 💡 Lưu ý tối ưu cho Waydroid & Wayland
+## 🛠 Xử lý sự cố thường gặp
 
-1. **Waydroid toàn màn hình:** Nên chạy Waydroid ở chế độ toàn màn hình (`waydroid show-full-ui`) hoặc đặt đúng kích thước màn hình trong tab **Analog & Màn hình** của app để tọa độ khớp 100%.
-2. **Đa màn hình (Multi-monitor):** Wayland mặc định ánh xạ thiết bị `uinput` touchscreen lên toàn bộ vùng hiển thị hoặc màn hình chính. Nếu bạn dùng 2 màn hình:
-   - Đặt Waydroid ở màn hình chính, hoặc
-   - Dùng quy tắc gán output cho thiết bị `"WayPad-MOBA-Touchscreen"` trong compositor của bạn (ví dụ trên Hyprland: `device { name = waypad-moba-touchscreen; output = DP-1 }`, hoặc trên GNOME dùng `gsettings` / `xinput --map-to-output` nếu chạy XWayland).
-3. **Tay cầm Bluetooth/D-Input giá rẻ:** Nếu cần Analog Phải không nhận, hãy bật tùy chọn **"Tay cầm D-Input (Analog Phải ở trục Z/RZ)"** trong tab **Analog & Màn hình**.
+1. **Vừa di chuyển vừa nhấn chiêu bị ngắt di chuyển / chỉ nhận 1 ngón:**
+   - Đảm bảo đang chạy chế độ **Waydroid Direct** (tab **🕹 Analog → Backend**) và đã mở Waydroid trước khi bấm **BẮT ĐẦU MAP**.
+   - Bật **Khóa độc quyền tay cầm (chặn Steam/Desktop)** để tránh Steam hoặc Waydroid gửi sự kiện chuột song song làm Android hủy cảm ứng đa điểm.
+2. **Nhấn giữ nút chiêu nhưng game tung chiêu ngay lập tức:**
+   - Kiểm tra xem nút bạn bấm có đang ở chế độ `skill_aim` hay không (tab **🎯 Phím → Kiểu thao tác**).
+   - Mở tab **📡 Test → Nhật ký sự kiện** (hoặc chạy `./run.sh --cli --debug-events`): khi bạn giữ `L1/L2/R1/R2`, log phải hiện `SKILL ... GIỮ -> Touch DOWN ... | chờ xoay RS` và **chỉ** hiện `SKILL ... THẢ -> Touch UP` khi bạn thật sự thả nút.
+   - Nếu dùng cò analog (`L2/R2`) bị nhạy quá, giảm **Ngưỡng bấm L2/R2** xuống `0.30–0.35` trong tab **🕹 Analog**.
+3. **Tay cầm Bluetooth/D-Input không nhận Analog Phải:**
+   - Bật tùy chọn **Tay cầm D-Input (RS ở trục Z/RZ)** trong tab **🕹 Analog**.
+4. **Dùng chế độ dự phòng `uinput` trên máy nhiều màn hình:**
+   - Đặt Waydroid ở màn hình chính, hoặc dùng **Waydroid Direct** (không cần chỉnh tọa độ màn hình vì bơm thẳng vào độ phân giải Android).
 
 ---
 

@@ -35,10 +35,12 @@
     "hold_before_release_ms": 24
   },
   "gamepad": {
-    "trigger_press_threshold": 0.4,
-    "trigger_release_threshold": 0.22,
+    "trigger_press_threshold": 0.35,
+    "trigger_release_threshold": 0.18,
     "right_stick_deadzone": 0.12,
     "swap_dinput_right_stick": false,
+    "grab_gamepad": true,
+    "touch_backend": "waydroid",
     "overlay_opacity": 0.45,
     "poll_rate_hz": 120
   },
@@ -52,7 +54,8 @@
       "aim_radius": 0.175,
       "aim_deadzone": 0.12,
       "aim_curve": 1.0,
-      "aim_start_delay_ms": 12,
+      "aim_start_delay_ms": 16,
+      "keep_last_aim": false,
       "turbo_hz": 8.0,
       "invert_aim_y": false,
       "color": "#38bdf8"
@@ -66,7 +69,8 @@
       "aim_radius": 0.175,
       "aim_deadzone": 0.12,
       "aim_curve": 1.0,
-      "aim_start_delay_ms": 12,
+      "aim_start_delay_ms": 16,
+      "keep_last_aim": false,
       "turbo_hz": 8.0,
       "invert_aim_y": false,
       "color": "#22c55e"
@@ -80,7 +84,8 @@
       "aim_radius": 0.18,
       "aim_deadzone": 0.12,
       "aim_curve": 1.0,
-      "aim_start_delay_ms": 12,
+      "aim_start_delay_ms": 16,
+      "keep_last_aim": false,
       "turbo_hz": 8.0,
       "invert_aim_y": false,
       "color": "#a855f7"
@@ -94,7 +99,8 @@
       "aim_radius": 0.19,
       "aim_deadzone": 0.12,
       "aim_curve": 1.0,
-      "aim_start_delay_ms": 12,
+      "aim_start_delay_ms": 16,
+      "keep_last_aim": false,
       "turbo_hz": 8.0,
       "invert_aim_y": false,
       "color": "#f97316"

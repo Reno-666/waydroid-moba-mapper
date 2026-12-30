@@ -57,9 +57,14 @@ def test_dinput_right_stick_on_z_rz() -> None:
     assert evs[0].kind == "right_stick"
     assert evs[0].x > 0.99
 
-    # Digital L2/R2 should work on D-Input controller
+    # Digital L2/R2 should work on D-Input controller (emits UI trigger bar + button press/release)
     evs_l2 = dec.decode(e.EV_KEY, e.BTN_TL2, 1)
-    assert len(evs_l2) == 1 and evs_l2[0].button == "L2" and evs_l2[0].pressed
+    assert any(ev.kind == "trigger" and ev.button == "L2" and ev.value == 1.0 for ev in evs_l2)
+    assert any(ev.kind == "button" and ev.button == "L2" and ev.pressed for ev in evs_l2)
+
+    evs_l2_up = dec.decode(e.EV_KEY, e.BTN_TL2, 0)
+    assert any(ev.kind == "trigger" and ev.button == "L2" and ev.value == 0.0 for ev in evs_l2_up)
+    assert any(ev.kind == "button" and ev.button == "L2" and not ev.pressed for ev in evs_l2_up)
 
 
 def test_dpad_hat_decoding() -> None:
@@ -68,3 +73,37 @@ def test_dpad_hat_decoding() -> None:
     assert any(ev.button == "DPAD_LEFT" and ev.pressed for ev in evs)
     evs = dec.decode(e.EV_ABS, e.ABS_HAT0X, 0)
     assert any(ev.button == "DPAD_LEFT" and not ev.pressed for ev in evs)
+
+
+def test_xbox_bluetooth_brake_gas_does_not_conflict_with_btn_tl2() -> None:
+    """Xbox BT (hid-microsoft): RS on ABS_Z/ABS_RZ, triggers on ABS_BRAKE/ABS_GAS + BTN_TL2/TR2."""
+    xbox_bt_axes = {
+        e.ABS_X: AxisRange(0, 65535, rest_val=32768),
+        e.ABS_Y: AxisRange(0, 65535, rest_val=32768),
+        e.ABS_Z: AxisRange(0, 65535, rest_val=32768),   # Right stick X
+        e.ABS_RZ: AxisRange(0, 65535, rest_val=32768),  # Right stick Y
+        e.ABS_BRAKE: AxisRange(0, 1023, rest_val=0),    # L2 analog
+        e.ABS_GAS: AxisRange(0, 1023, rest_val=0),      # R2 analog
+    }
+    dec = GamepadEventDecoder(xbox_bt_axes, has_rx_ry=False, has_analog_triggers=True)
+    assert dec.use_z_as_right_stick is True
+    assert dec.l2_source == "ABS_BRAKE"
+    assert dec.r2_source == "ABS_GAS"
+
+    # Digital BTN_TL2 must be ignored so it never fights ABS_BRAKE and causes instant skill release!
+    assert dec.decode(e.EV_KEY, e.BTN_TL2, 1) == []
+    # Analog ABS_BRAKE engages L2 cleanly and holds it
+    evs = dec.decode(e.EV_ABS, e.ABS_BRAKE, 800)
+    assert any(ev.kind == "button" and ev.button == "L2" and ev.pressed for ev in evs)
+    # Digital release while analog is still pulled must NOT prematurely release!
+    assert dec.decode(e.EV_KEY, e.BTN_TL2, 0) == []
+
+
+def test_signed_zero_resting_trigger_does_not_stick_pressed() -> None:
+    axes = _xbox_axes()
+    axes[e.ABS_Z] = AxisRange(-32768, 32767, rest_val=0)
+    dec = GamepadEventDecoder(axes, has_rx_ry=True, has_analog_triggers=True)
+    evs = dec.decode(e.EV_ABS, e.ABS_Z, 0)
+    assert all(ev.kind != "button" for ev in evs)
+    assert dec.l2_val == 0.0
+

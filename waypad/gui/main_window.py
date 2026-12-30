@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -45,6 +46,7 @@ from waypad.gamepad import GamepadEvent, GamepadInfo, GamepadReaderThread, list_
 from waypad.gui.canvas import MappingCanvas, NodeKind
 from waypad.gui.overlay import WaydroidOverlayWindow
 from waypad.uinput_touch import BaseTouchBackend, MockTouchDevice, UInputTouchDevice
+from waypad.waydroid_touch import WaydroidDirectTouchDevice
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
@@ -476,6 +478,11 @@ class MainWindow(QMainWindow):
         self.chk_invert_y.toggled.connect(self._apply_button_inspector)
         form.addRow(self.chk_invert_y)
 
+        self.chk_keep_aim = QCheckBox("Giữ hướng ngắm cuối khi nhả RS")
+        self.chk_keep_aim.setToolTip("Nếu bật, khi Analog Phải tự bật về giữa ngay trước lúc thả chiêu sẽ giữ nguyên hướng ngắm cuối")
+        self.chk_keep_aim.toggled.connect(self._apply_button_inspector)
+        form.addRow(self.chk_keep_aim)
+
         lay.addWidget(self.node_group)
 
         # Quick select list of buttons in profile
@@ -497,10 +504,35 @@ class MainWindow(QMainWindow):
     def _build_sticks_screen_tab(self) -> QWidget:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         container = QWidget()
         lay = QVBoxLayout(container)
         lay.setContentsMargins(10, 10, 10, 10)
+
+        # Backend & Grab Group (MOST IMPORTANT for Waydroid multi-touch!)
+        backend_group = QGroupBox("Chế độ Cảm ứng Waydroid && Tay cầm")
+        bf = QFormLayout(backend_group)
+
+        self.combo_backend = QComboBox()
+        self.combo_backend.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.combo_backend.setMinimumContentsLength(16)
+        self.combo_backend.addItem("Waydroid Direct (Đa điểm chuẩn 100%)", "waydroid")
+        self.combo_backend.addItem("Linux uinput (Wayland Virtual Touch)", "uinput")
+        self.combo_backend.setToolTip(
+            "Waydroid Direct bơm thẳng vào /dev/input/wl_touch_events trong container Waydroid "
+            "— khắc phục hoàn toàn lỗi ngắt di chuyển / mất đa điểm của compositor!"
+        )
+        self.combo_backend.currentIndexChanged.connect(self._apply_global_settings)
+        bf.addRow("Backend:", self.combo_backend)
+
+        self.chk_grab = QCheckBox("Khóa độc quyền tay cầm (chặn Steam/Desktop)")
+        self.chk_grab.setToolTip("Dùng EVIOCGRAB để Steam/Waydroid không tự nhấn chuột hoặc phím khi bạn bấm L1/L2/R1/R2")
+        self.chk_grab.toggled.connect(self._apply_global_settings)
+        bf.addRow(self.chk_grab)
+        lay.addWidget(backend_group)
 
         # Left Stick Group
         joy_group = QGroupBox("Analog Trái (LS — Di chuyển)")
@@ -524,16 +556,16 @@ class MainWindow(QMainWindow):
         self.spin_joy_dz.valueChanged.connect(self._apply_global_settings)
         jf.addRow("Deadzone LS:", self.spin_joy_dz)
 
-        self.chk_joy_center = QCheckBox("Chạm tâm trước khi kéo (cho Joystick nổi)")
+        self.chk_joy_center = QCheckBox("Chạm tâm trước khi kéo (Joystick nổi)")
         self.chk_joy_center.toggled.connect(self._apply_global_settings)
         jf.addRow(self.chk_joy_center)
         lay.addWidget(joy_group)
 
         # Camera Pan + Cancel Zone
-        cam_group = QGroupBox("Analog Phải (Camera Pan) & Hủy chiêu")
+        cam_group = QGroupBox("Analog Phải && Hủy chiêu")
         cf = QFormLayout(cam_group)
 
-        self.chk_cam_pan = QCheckBox("Dùng RS để liếc bản đồ khi không giữ chiêu")
+        self.chk_cam_pan = QCheckBox("Dùng RS liếc bản đồ khi không giữ chiêu")
         self.chk_cam_pan.toggled.connect(self._apply_global_settings)
         cf.addRow(self.chk_cam_pan)
 
@@ -541,32 +573,32 @@ class MainWindow(QMainWindow):
         self.spin_cancel_ms.setRange(0, 120)
         self.spin_cancel_ms.setSuffix(" ms")
         self.spin_cancel_ms.valueChanged.connect(self._apply_global_settings)
-        cf.addRow("Thời gian trượt Hủy chiêu:", self.spin_cancel_ms)
+        cf.addRow("Thời gian trượt Hủy:", self.spin_cancel_ms)
 
         self.spin_trig_press = QDoubleSpinBox()
         self.spin_trig_press.setRange(0.10, 0.90)
         self.spin_trig_press.setSingleStep(0.05)
         self.spin_trig_press.valueChanged.connect(self._apply_global_settings)
-        cf.addRow("Ngưỡng bấm cò L2/R2:", self.spin_trig_press)
+        cf.addRow("Ngưỡng bấm L2/R2:", self.spin_trig_press)
 
-        self.chk_dinput_rs = QCheckBox("Tay cầm D-Input (Analog Phải ở trục Z/RZ)")
+        self.chk_dinput_rs = QCheckBox("Tay cầm D-Input (RS ở trục Z/RZ)")
         self.chk_dinput_rs.toggled.connect(self._apply_global_settings)
         cf.addRow(self.chk_dinput_rs)
         lay.addWidget(cam_group)
 
         # Viewport / Waydroid Screen
-        vp_group = QGroupBox("Màn hình Waydroid & Overlay")
+        vp_group = QGroupBox("Màn hình Waydroid && Overlay")
         vf = QFormLayout(vp_group)
 
         self.spin_dw = QSpinBox()
         self.spin_dw.setRange(640, 7680)
         self.spin_dw.valueChanged.connect(self._apply_global_settings)
-        vf.addRow("Chiều rộng màn hình:", self.spin_dw)
+        vf.addRow("Chiều rộng:", self.spin_dw)
 
         self.spin_dh = QSpinBox()
         self.spin_dh.setRange(360, 4320)
         self.spin_dh.valueChanged.connect(self._apply_global_settings)
-        vf.addRow("Chiều cao màn hình:", self.spin_dh)
+        vf.addRow("Chiều cao:", self.spin_dh)
 
         btn_auto_res = QPushButton("Tự nhận độ phân giải màn hình")
         btn_auto_res.clicked.connect(self._detect_screen_resolution)
@@ -576,7 +608,7 @@ class MainWindow(QMainWindow):
         self.spin_overlay_alpha.setRange(0.10, 1.00)
         self.spin_overlay_alpha.setSingleStep(0.05)
         self.spin_overlay_alpha.valueChanged.connect(self._apply_global_settings)
-        vf.addRow("Độ mờ Overlay khi chơi:", self.spin_overlay_alpha)
+        vf.addRow("Độ mờ Overlay:", self.spin_overlay_alpha)
 
         lay.addWidget(vp_group)
         lay.addStretch(1)
@@ -587,7 +619,7 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
 
         sticks_row = QHBoxLayout()
         self.ls_radar = StickRadarWidget("Analog Trái (LS)", "#38bdf8")
@@ -622,10 +654,19 @@ class MainWindow(QMainWindow):
 
         self.lbl_touches = QLabel("0 ngón")
         self.lbl_touches.setWordWrap(True)
-        sf.addRow("Điểm chạm Multi-Touch:", self.lbl_touches)
+        sf.addRow("Multi-Touch:", self.lbl_touches)
         lay.addWidget(state_box)
 
-        lay.addStretch(1)
+        log_box = QGroupBox("Nhật ký sự kiện (Live Debug)")
+        ll = QVBoxLayout(log_box)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setStyleSheet(
+            "background: #020617; color: #94a3b8; font-family: monospace; font-size: 11px; border: 1px solid #1e293b;"
+        )
+        self.log_view.setMinimumHeight(130)
+        ll.addWidget(self.log_view)
+        lay.addWidget(log_box, 1)
         return w
 
     # ------------------------------------------------------------------
@@ -807,6 +848,8 @@ class MainWindow(QMainWindow):
                     self.spin_aim_delay.setValue(m.aim_start_delay_ms)
                     self.chk_invert_y.setEnabled(is_skill)
                     self.chk_invert_y.setChecked(m.invert_aim_y)
+                    self.chk_keep_aim.setEnabled(is_skill)
+                    self.chk_keep_aim.setChecked(m.keep_last_aim)
                     self.spin_turbo_hz.setEnabled(is_turbo)
                     self.spin_turbo_hz.setValue(m.turbo_hz)
             elif kind == "joystick":
@@ -824,6 +867,7 @@ class MainWindow(QMainWindow):
                 self.spin_aim_delay.setEnabled(False)
                 self.spin_turbo_hz.setEnabled(False)
                 self.chk_invert_y.setEnabled(False)
+                self.chk_keep_aim.setEnabled(False)
             elif kind == "cancel_zone":
                 self.node_group.setEnabled(True)
                 self.btn_delete_node.setEnabled(False)
@@ -838,6 +882,7 @@ class MainWindow(QMainWindow):
                 self.spin_aim_delay.setEnabled(False)
                 self.spin_turbo_hz.setEnabled(False)
                 self.chk_invert_y.setEnabled(False)
+                self.chk_keep_aim.setEnabled(False)
             elif kind == "camera_pan":
                 self.node_group.setEnabled(True)
                 self.btn_delete_node.setEnabled(False)
@@ -853,8 +898,13 @@ class MainWindow(QMainWindow):
                 self.spin_aim_delay.setEnabled(False)
                 self.spin_turbo_hz.setEnabled(False)
                 self.chk_invert_y.setEnabled(False)
+                self.chk_keep_aim.setEnabled(False)
 
             # Global tab values
+            b_idx = self.combo_backend.findData(self.profile.gamepad.touch_backend)
+            if b_idx >= 0:
+                self.combo_backend.setCurrentIndex(b_idx)
+            self.chk_grab.setChecked(self.profile.gamepad.grab_gamepad)
             self.chk_joy_enabled.setChecked(self.profile.joystick.enabled)
             self.spin_joy_r.setValue(self.profile.joystick.radius)
             self.spin_joy_dz.setValue(self.profile.joystick.deadzone)
@@ -887,6 +937,7 @@ class MainWindow(QMainWindow):
             m.aim_start_delay_ms = self.spin_aim_delay.value()
             m.turbo_hz = round(self.spin_turbo_hz.value(), 1)
             m.invert_aim_y = self.chk_invert_y.isChecked()
+            m.keep_last_aim = self.chk_keep_aim.isChecked()
             if m.action == "cancel":
                 self.profile.cancel_zone.x = m.x
                 self.profile.cancel_zone.y = m.y
@@ -894,6 +945,7 @@ class MainWindow(QMainWindow):
             self.spin_aim_dz.setEnabled(m.action == "skill_aim")
             self.spin_aim_delay.setEnabled(m.action == "skill_aim")
             self.chk_invert_y.setEnabled(m.action == "skill_aim")
+            self.chk_keep_aim.setEnabled(m.action == "skill_aim")
             self.spin_turbo_hz.setEnabled(m.action == "turbo_tap")
         elif kind == "joystick":
             self.profile.joystick.x = round(self.spin_x.value(), 4)
@@ -914,6 +966,8 @@ class MainWindow(QMainWindow):
     def _apply_global_settings(self) -> None:
         if self._updating_ui:
             return
+        self.profile.gamepad.touch_backend = self.combo_backend.currentData() or "waydroid"
+        self.profile.gamepad.grab_gamepad = self.chk_grab.isChecked()
         self.profile.joystick.enabled = self.chk_joy_enabled.isChecked()
         self.profile.joystick.radius = round(self.spin_joy_r.value(), 3)
         self.profile.joystick.deadzone = round(self.spin_joy_dz.value(), 2)
@@ -990,25 +1044,51 @@ class MainWindow(QMainWindow):
             )
             return
 
-        try:
-            self._touch_backend = UInputTouchDevice(self.profile.viewport)
-        except Exception as exc:
-            QMessageBox.critical(
-                self,
-                "Không thể tạo màn hình cảm ứng ảo (/dev/uinput)",
-                f"{exc}\n\n"
-                "Mẹo: Chạy lệnh './install.sh' để tự động cấp quyền /dev/uinput cho user hiện tại "
-                "(hoặc chạy thử với sudo).",
-            )
-            return
+        backend_mode = self.profile.gamepad.touch_backend
+        backend_label = ""
+        if backend_mode == "waydroid":
+            try:
+                wd = WaydroidDirectTouchDevice(self.profile.viewport)
+                self._touch_backend = wd
+                backend_label = f"Waydroid Direct ({wd.display_width}x{wd.display_height})"
+            except Exception as exc:
+                ans = QMessageBox.question(
+                    self,
+                    "Không kết nối được Waydroid Direct",
+                    f"{exc}\n\n"
+                    "Bạn có muốn chuyển sang dùng backend dự phòng 'Linux uinput' ngay bây giờ không?\n"
+                    "(Khuyên dùng: mở Waydroid trước rồi bấm Bắt đầu lại để đạt đa điểm ổn định nhất.)",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                backend_mode = "uinput"
 
+        if backend_mode == "uinput":
+            try:
+                self._touch_backend = UInputTouchDevice(self.profile.viewport)
+                backend_label = "Linux uinput MT-B"
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "Không thể tạo màn hình cảm ứng ảo (/dev/uinput)",
+                    f"{exc}\n\n"
+                    "Mẹo: Chạy lệnh './install.sh' để tự động cấp quyền /dev/uinput cho user hiện tại "
+                    "(hoặc chạy thử với sudo).",
+                )
+                return
+
+        assert self._touch_backend is not None
         self._engine = MobaMapperEngine(self.profile, self._touch_backend)
+        self._engine.add_log(f"Khởi động backend: {backend_label}")
         self._engine.start_ticker()
         self._reader = GamepadReaderThread(
             device_path=device_path,
             settings=self.profile.gamepad,
             on_event=self._engine.handle_event,
             on_error=self._gamepad_error_signal.emit,
+            grab=self.profile.gamepad.grab_gamepad,
+            on_log=self._engine.add_log,
         )
         self._reader.start()
         self._running = True
@@ -1016,7 +1096,8 @@ class MainWindow(QMainWindow):
         self.btn_start.setObjectName("primaryStop")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
-        self.status.showMessage(f"ĐANG CHẠY • Tay cầm: {device_path} → Virtual Touchscreen (Waydroid)")
+        grab_tag = "Grab=BẬT" if self.profile.gamepad.grab_gamepad else "Grab=TẮT"
+        self.status.showMessage(f"ĐANG CHẠY • {backend_label} • {grab_tag} • Tay cầm: {device_path}")
 
     def _stop_mapper(self) -> None:
         self._running = False
@@ -1144,6 +1225,14 @@ class MainWindow(QMainWindow):
             self.lbl_touches.setText(desc)
         else:
             self.lbl_touches.setText("0 ngón")
+
+        if snap.recent_logs:
+            log_text = "\n".join(snap.recent_logs[-20:])
+            if self.log_view.toPlainText() != log_text:
+                self.log_view.setPlainText(log_text)
+                sb = self.log_view.verticalScrollBar()
+                if sb is not None:
+                    sb.setValue(sb.maximum())
 
     def closeEvent(self, event) -> None:
         self._stop_mapper()
